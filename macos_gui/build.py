@@ -28,7 +28,7 @@ def run(*args, **kwargs):
 def verify(app: Path, arch: str) -> None:
     run("codesign", "--verify", "--deep", "--strict", app)
     executable = app / "Contents/MacOS/pyvpn"
-    run("lipo", "-verify_arch", arch, executable)
+    run("lipo", executable, "-verify_arch", arch)
     # Verify all bundled Mach-O slices, including Tcl/Tk and cryptography.
     for path in (app / "Contents").rglob("*"):
         if path.is_symlink() or not path.is_file():

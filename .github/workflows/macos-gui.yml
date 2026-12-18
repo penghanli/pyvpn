@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-15
+            runner: macos-26
             python_arch: arm64
             requirements: offline_release/build-requirements.txt
           - arch: x86_64
@@ -39,6 +39,8 @@ jobs:
         with:
           python-version: "3.12"
           architecture: ${{ matrix.python_arch }}
+          cache: pip
+          cache-dependency-path: ${{ matrix.requirements }}
       - name: Prepare Intel cryptography build
         if: matrix.arch == 'x86_64'
         run: |
@@ -48,6 +50,19 @@ jobs:
           echo "PIP_NO_BINARY=cryptography" >> "$GITHUB_ENV"
       - run: python -m pip install -r ${{ matrix.requirements }}
       - run: python -m pytest tests offline_release/tests
+      - name: Open and close a native utun without changing routes or DNS
+        run: |
+          sudo -n "$(command -v python)" - <<'PY'
+          import sys
+          sys.path.insert(0, "src")
+          from pyvpn.tun import MacUtunDevice
+          tun = MacUtunDevice.create("auto", 1280)
+          try:
+              print("Opened", tun.name)
+              assert tun.name.startswith("utun")
+          finally:
+              tun.close()
+          PY
       - name: Build app, verify signature and launch the unzipped UI
         run: python macos_gui/build.py
       - name: Check packaged tunnel helper against a local TLS fixture
