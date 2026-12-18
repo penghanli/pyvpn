@@ -1,10 +1,10 @@
-# pyvpn for macOS · 0.1.0-r1
+# pyvpn for macOS · 0.1.0-r2
 
 这是独立的 Mac 图形客户端，内含 Python 和依赖，不需要安装 Homebrew、命令行客户端或其他驱动。使用现有 pyvpn 服务端，不需要重新部署。
 
 ## 安装与连接
 
-1. 点苹果菜单 > 关于本机。显示 Apple M 系列芯片选 `arm64`，显示 Intel 处理器选 `x86_64`。要求 macOS 12 或更新版本。
+1. 使用 **`pyvpn-macos-universal2-0.1.0-r2.zip`**。同一个应用原生支持 Apple 芯片（包括 M 系列和 MacBook Neo）与 Intel 处理器，macOS 会自动选择。系统要求 macOS 12 或更新版本。
 2. 解压 ZIP，把 **pyvpn.app** 拖到“应用程序”后双击打开。不要用 sudo 启动整个应用。
 3. 首次使用会弹出“添加节点”。节点 ID 可用 `default` 或 `Tokyo`；填服务器公网 IPv4 或域名、控制端口（默认 `8443`）、共享 Token 和服务器证书指纹（`sha256:` 加 64 位十六进制）。**不是压缩包的 SHA-256**。从节点管理员那里获取这两项，不填 `PYVPN_TOKEN=` 前缀。
 4. 保存后点“连接”，在 macOS 系统弹窗授权。授权只用于启动隧道进程和配置路由、DNS。等右上角显示“已连接”再使用。

@@ -1,6 +1,7 @@
 """macOS CI: exercise the packaged root helper and local IPC without touching routes."""
 
 import asyncio
+import platform
 import ssl
 import subprocess
 import sys
@@ -37,7 +38,8 @@ async def check(work: Path, executable: Path) -> None:
 
     def launch(path):
         return subprocess.Popen(
-            ["sudo", "-n", executable, "--tunnel-worker", path], stdin=subprocess.DEVNULL,
+            ["sudo", "-n", "/usr/bin/arch", "-" + platform.machine(), executable, "--tunnel-worker", path],
+            stdin=subprocess.DEVNULL,
         )
 
     server = await asyncio.start_server(reject, "127.0.0.1", 0, ssl=context)
@@ -64,4 +66,9 @@ if __name__ == "__main__":
         work = Path(directory)
         subprocess.run(["ditto", "-x", "-k", sys.argv[1], work], check=True)
         executable, = work.glob("*/pyvpn.app/Contents/MacOS/pyvpn")
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", executable.parents[2]], check=True)
+        subprocess.run(
+            ["/usr/bin/arch", "-" + platform.machine(), executable, "--smoke-test"],
+            timeout=60, env={"HOME": directory, "PATH": "/usr/bin:/bin"}, check=True,
+        )
         asyncio.run(check(work, executable))

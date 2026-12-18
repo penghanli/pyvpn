@@ -19,7 +19,7 @@ from .macos_session import MacSession
 from .profiles import ProfileError, ServerProfile, add_profile, selected_profile
 
 
-VERSION = "0.1.0-r1"
+VERSION = "0.1.0-r2"
 LOG = logging.getLogger("pyvpn.macos")
 
 

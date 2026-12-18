@@ -16,7 +16,36 @@ permissions:
 
 jobs:
   build:
-    name: macOS GUI ${{ matrix.arch }}
+    name: Build universal2
+    runs-on: macos-15-intel
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: offline_release/build-requirements.txt
+      - name: Build Intel extensions at the same versions as the Apple silicon wheels
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          export OPENSSL_STATIC=1
+          python -m pip install --no-binary=cryptography -r offline_release/build-requirements.txt
+      - name: Build and verify both architectures in a single signed app
+        run: python macos_gui/build.py --universal2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-gui-universal2
+          path: macos_gui/dist/pyvpn-macos-universal2-*.zip*
+          if-no-files-found: error
+
+  verify:
+    needs: build
+    name: Test universal2 on ${{ matrix.arch }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -31,23 +60,23 @@ jobs:
             python_arch: x64
             requirements: offline_release/build-requirements-macos-x86_64.txt
     runs-on: ${{ matrix.runner }}
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-gui-universal2
+          path: macos_gui/dist
+      - name: Verify archive checksum and native runner
+        working-directory: macos_gui/dist
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          shasum -a 256 -c *.zip.sha256
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           architecture: ${{ matrix.python_arch }}
           cache: pip
           cache-dependency-path: ${{ matrix.requirements }}
-      - name: Prepare Intel cryptography build
-        if: matrix.arch == 'x86_64'
-        run: |
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
-          echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
-          echo "PIP_NO_BINARY=cryptography" >> "$GITHUB_ENV"
       - run: python -m pip install -r ${{ matrix.requirements }}
       - run: python -m pytest tests offline_release/tests
       - name: Open and close a native utun without changing routes or DNS
@@ -63,12 +92,5 @@ jobs:
           finally:
               tun.close()
           PY
-      - name: Build app, verify signature and launch the unzipped UI
-        run: python macos_gui/build.py
-      - name: Check packaged tunnel helper against a local TLS fixture
-        run: python macos_gui/check_worker.py macos_gui/dist/pyvpn-macos-${{ matrix.arch }}-*.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-gui-${{ matrix.arch }}
-          path: macos_gui/dist/*
-          if-no-files-found: error
+      - name: Launch the native GUI and test its tunnel helper against a local TLS fixture
+        run: python macos_gui/check_worker.py macos_gui/dist/pyvpn-macos-universal2-*.zip

@@ -1,5 +1,6 @@
-"""Build, sign and smoke-test a native-architecture macOS desktop archive."""
+"""Build, sign and smoke-test a native or universal macOS desktop archive."""
 
+import argparse
 import hashlib
 import importlib.metadata
 import os
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
 
@@ -21,14 +23,40 @@ sys.path.insert(0, str(ROOT / "src"))
 from pyvpn.macos_gui import VERSION
 
 
+UNIVERSAL_ARCHS = ("x86_64", "arm64")
+
+
 def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
+
+
+def universal_dependencies(work: Path) -> Path:
+    """Combine extension *inputs* in staging, never splice frozen executables."""
+    if platform.machine() != "x86_64":
+        raise RuntimeError("Use an Intel Mac with universal2 Python to build this target.")
+    run("lipo", Path(sys.executable).resolve(), "-verify_arch", *UNIVERSAL_ARCHS)
+    overlay = work / "universal-dependencies"
+    versions = [f"{name}=={importlib.metadata.version(name)}" for name in ("cffi", "cryptography")]
+    run(
+        sys.executable, "-m", "pip", "install", "--no-deps", "--no-compile", "--only-binary=:all:",
+        "--platform", "macosx_11_0_arm64", "--target", overlay, *versions,
+    )
+    intel = Path(sysconfig.get_path("platlib"))
+    for extension in overlay.rglob("*.so"):
+        native = intel / extension.relative_to(overlay)
+        merged = extension.with_suffix(".universal")
+        run("lipo", "-create", native, extension, "-output", merged)
+        run("lipo", merged, "-verify_arch", *UNIVERSAL_ARCHS)
+        run("codesign", "--force", "--sign", "-", "--timestamp=none", merged)
+        merged.replace(extension)
+    return overlay
 
 
 def verify(app: Path, arch: str) -> None:
     run("codesign", "--verify", "--deep", "--strict", app)
     executable = app / "Contents/MacOS/pyvpn"
-    run("lipo", executable, "-verify_arch", arch)
+    archs = UNIVERSAL_ARCHS if arch == "universal2" else (arch,)
+    run("lipo", executable, "-verify_arch", *archs)
     # Verify all bundled Mach-O slices, including Tcl/Tk and cryptography.
     for path in (app / "Contents").rglob("*"):
         if path.is_symlink() or not path.is_file():
@@ -36,9 +64,10 @@ def verify(app: Path, arch: str) -> None:
         with path.open("rb") as f:
             if f.read(4) not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
                 continue
-        output = subprocess.check_output(["otool", "-arch", arch, "-l", path], text=True)
+        run("lipo", path, "-verify_arch", *archs)
+        output = subprocess.check_output(["otool", "-arch", "all", "-l", path], text=True)
         versions = re.findall(r"(?:\bminos|LC_VERSION_MIN_MACOSX\s+cmdsize \d+\s+version)\s+([\d.]+)", output)
-        if not versions or any(tuple(map(int, v.split(".")[:2])) > (12, 0) for v in versions):
+        if len(versions) < len(archs) or any(tuple(map(int, v.split(".")[:2])) > (12, 0) for v in versions):
             raise RuntimeError(f"incompatible deployment target: {path} {versions}")
     run(executable, "--smoke-test", timeout=60, env={"HOME": str(app.parent), "PATH": "/usr/bin:/bin"})
 
@@ -66,6 +95,9 @@ def build(work: Path, arch: str) -> None:
     name = f"pyvpn-macos-{arch}-{VERSION}"
     package = work / name
     icon = work / "pyvpn.icns"
+    env = os.environ.copy()
+    if arch == "universal2":
+        env["PYTHONPATH"] = str(universal_dependencies(work))
     run("swift", HERE / "icon.swift", work / "pyvpn.iconset")
     run("iconutil", "-c", "icns", work / "pyvpn.iconset", "-o", icon)
     run(
@@ -74,6 +106,7 @@ def build(work: Path, arch: str) -> None:
         "--osx-bundle-identifier", "io.github.penghanli.pyvpn", "--target-architecture", arch,
         "--paths", ROOT / "src", "--distpath", work / "frozen", "--workpath", work / "build",
         "--specpath", work, HERE / "entrypoint.py",
+        env=env,
     )
     package.mkdir()
     app = package / "pyvpn.app"
@@ -109,6 +142,9 @@ def build(work: Path, arch: str) -> None:
 if __name__ == "__main__":
     if sys.platform != "darwin" or platform.machine() not in ("arm64", "x86_64"):
         raise SystemExit("Build on a Mac with a native Python 3.12 interpreter.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--universal2", action="store_true")
+    args = parser.parse_args()
     os.environ["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
     with tempfile.TemporaryDirectory(prefix="pyvpn-build-") as directory:
-        build(Path(directory), platform.machine())
+        build(Path(directory), "universal2" if args.universal2 else platform.machine())
