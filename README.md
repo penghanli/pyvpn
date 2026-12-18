@@ -10,7 +10,7 @@ to the tunnel, and restore local networking when disconnected.
 ## Current Scope
 
 - Server: Linux VPS only.
-- Clients: Linux, Windows, Android, and experimental macOS CLI.
+- Clients: Linux, Windows, Android, and experimental macOS desktop and CLI.
 - Tunnel: IPv4 over encrypted UDP.
 - Control channel: TLS with token authentication and certificate fingerprint
   pinning.
@@ -215,6 +215,10 @@ the Android VPN permission, and tap **Connect**. See `android/README.md` for the
 complete Android instructions.
 
 ### macOS Client
+
+For the graphical client, see [pyvpn.app for Apple silicon and Intel](macos_gui/README.md).
+It uses the existing server and asks for administrator authorization when connecting.
+It tunnels IPv4 only and does not implement the Windows disconnect guard.
 
 The macOS CLI client is experimental. It uses the native `utun` kernel control
 from Python and must run with `sudo`. A production macOS app should use the

@@ -1,0 +1,12 @@
+pyvpn for macOS includes software distributed under the following terms:
+
+Python 3.12: Python Software Foundation License
+Tcl and Tk: Tcl/Tk license terms
+cryptography: Apache License 2.0 or BSD License
+OpenSSL: Apache License 2.0
+cffi: MIT License
+pycparser: BSD License
+PyInstaller bootloader: GPL with PyInstaller's distribution exception
+
+See licenses/ for the license files supplied by the build dependencies.
+The macOS system networking components are not distributed in this package.

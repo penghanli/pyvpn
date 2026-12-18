@@ -1,5 +1,7 @@
 import subprocess
 
+import pytest
+
 from pyvpn import routes
 
 
@@ -81,3 +83,42 @@ destination: 51.79.147.199
         "128.0.0.0",
         "10.8.0.1",
     ] in commands
+
+
+def test_macos_cleanup_only_removes_routes_created_by_this_session(monkeypatch):
+    commands = []
+
+    def fake_run(args, *, check=True):
+        commands.append(args)
+        if "-host" in args or args[4] == "128.0.0.0":
+            return _completed("File exists")
+        return _completed()
+
+    monkeypatch.setattr(routes, "_mac_default_route", lambda: routes.RouteInfo("192.0.2.1", "en0", None))
+    monkeypatch.setattr(routes, "run", fake_run)
+    network = routes.MacClientNetwork("utun7", ["192.0.2.9"], "10.8.0.1", "1.1.1.1")
+    with pytest.raises(routes.PlatformError, match="split route"):
+        network.setup()
+    network.cleanup()
+    assert [cmd for cmd in commands if "delete" in cmd] == [
+        ["route", "-n", "delete", "-net", "0.0.0.0", "-netmask", "128.0.0.0"]
+    ]
+
+
+def test_dns_restore_preserves_backup_on_failure(monkeypatch, tmp_path):
+    path = tmp_path / "dns.json"
+    path.write_text('{"service": "Wi-Fi", "dns": ["192.0.2.1"]}', encoding="utf-8")
+
+    def fail(args):
+        raise routes.PlatformError("restore failed")
+
+    monkeypatch.setattr(routes, "run", fail)
+    manager = routes.MacDnsManager("en0", "1.1.1.1", state_path=path)
+    with pytest.raises(routes.PlatformError):
+        manager.cleanup()
+    assert path.exists()
+    commands = []
+    monkeypatch.setattr(routes, "run", commands.append)
+    manager.cleanup()
+    assert commands == [["networksetup", "-setdnsservers", "Wi-Fi", "192.0.2.1"]]
+    assert not path.exists()

@@ -1,5 +1,8 @@
 # macOS NetworkExtension client
 
+For the working desktop client using the existing Python tunnel, see
+[macos_gui](../macos_gui/README.md). The app does not use this Swift prototype.
+
 macOS production packaging should use a signed `NEPacketTunnelProvider`
 extension. For direct CLI testing, the Python client now has an experimental
 sudo-based `utun` path; see `docs/macos-client.md`.

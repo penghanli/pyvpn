@@ -82,16 +82,14 @@ def _mac_route_get(destination: str) -> RouteInfo:
     )
 
 
-def _run_macos_route_add_or_change(add_args: list[str], change_args: list[str]) -> None:
-    result = run(add_args, check=False)
-    if result.returncode == 0:
-        return
-    change_result = run(change_args, check=False)
-    if change_result.returncode == 0:
-        return
-    output = (change_result.stderr or result.stderr or change_result.stdout or result.stdout).strip()
-    detail = f": {output}" if output else ""
-    raise PlatformError(f"could not install macOS route{detail}")
+def _add_mac_route(*args: str) -> bool:
+    result = run(["route", "-n", "add", *args], check=False)
+    # BSD route can report an existing entry on stderr with a zero exit status.
+    if "file exists" in (result.stderr + result.stdout).lower():
+        return False
+    if result.returncode:
+        raise PlatformError(f"could not install macOS route: {result.stderr.strip()}")
+    return True
 
 
 def _mac_service_for_device(device: str) -> str | None:
@@ -271,11 +269,12 @@ class MacDnsManager:
         if not self.service:
             return
         result = run(["networksetup", "-getdnsservers", self.service], check=False)
+        if result.returncode != 0:
+            raise PlatformError("could not back up the current macOS DNS settings")
         self.previous_dns = []
-        if result.returncode == 0:
-            lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-            if lines and not lines[0].startswith("There aren't any DNS Servers"):
-                self.previous_dns = lines
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if lines and not lines[0].startswith("There aren't any DNS Servers"):
+            self.previous_dns = lines
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         self.state_path.write_text(
             json.dumps({"service": self.service, "dns": self.previous_dns}),
@@ -297,11 +296,9 @@ class MacDnsManager:
                     previous_dns = [str(item) for item in dns_value]
             except (OSError, json.JSONDecodeError):
                 pass
-        if service:
-            if previous_dns:
-                run(["networksetup", "-setdnsservers", service, *previous_dns], check=False)
-            else:
-                run(["networksetup", "-setdnsservers", service, "Empty"], check=False)
+        if not service or previous_dns is None:
+            return
+        run(["networksetup", "-setdnsservers", service, *(previous_dns or ["Empty"])])
         try:
             self.state_path.unlink()
         except OSError:
@@ -317,6 +314,7 @@ class MacClientNetwork:
     manage_dns: bool = True
     dns_state_path: Path = Path("/var/run/pyvpn/macos-dns-state.json")
     bypassed_ips: list[str] = field(default_factory=list)
+    split_routes: list[str] = field(default_factory=list)
     dns_manager: MacDnsManager | None = None
     default_gateway: str | None = None
     default_interface: str | None = None
@@ -330,51 +328,18 @@ class MacClientNetwork:
         self.default_interface = default_route.dev
         if self.default_gateway is None and self.default_interface is None:
             raise PlatformError("could not determine the current macOS default route")
+        if self.default_interface and self.default_interface.startswith("utun"):
+            raise PlatformError("another VPN owns the macOS default route")
 
         for server_ip in dict.fromkeys(self.server_ips):
-            run(["route", "-n", "delete", "-host", server_ip], check=False)
-            if self.default_gateway:
-                run(["route", "-n", "add", "-host", server_ip, self.default_gateway])
-            else:
-                run(
-                    [
-                        "route",
-                        "-n",
-                        "add",
-                        "-host",
-                        server_ip,
-                        "-interface",
-                        str(self.default_interface),
-                    ]
-                )
-            self.bypassed_ips.append(server_ip)
+            target = [self.default_gateway] if self.default_gateway else ["-interface", str(self.default_interface)]
+            if _add_mac_route("-host", server_ip, *target):
+                self.bypassed_ips.append(server_ip)
 
         for network in ("0.0.0.0", "128.0.0.0"):
-            run(
-                ["route", "-n", "delete", "-net", network, "-netmask", "128.0.0.0"],
-                check=False,
-            )
-            add_args = [
-                "route",
-                "-n",
-                "add",
-                "-net",
-                network,
-                "-netmask",
-                "128.0.0.0",
-                self.gateway,
-            ]
-            change_args = [
-                "route",
-                "-n",
-                "change",
-                "-net",
-                network,
-                "-netmask",
-                "128.0.0.0",
-                self.gateway,
-            ]
-            _run_macos_route_add_or_change(add_args, change_args)
+            if not _add_mac_route("-net", network, "-netmask", "128.0.0.0", self.gateway):
+                raise PlatformError("another VPN owns a macOS split route")
+            self.split_routes.append(network)
 
         self._verify_split_routes()
 
@@ -389,6 +354,8 @@ class MacClientNetwork:
 
     def _verify_split_routes(self) -> None:
         for probe in ("1.1.1.1", "129.0.0.1"):
+            if probe in self.server_ips:
+                continue
             route = _mac_route_get(probe)
             if route.dev != self.tun_name:
                 raise PlatformError(
@@ -397,25 +364,23 @@ class MacClientNetwork:
                     f"expected {self.tun_name}"
                 )
 
-        server_route = _mac_route_get(self.server_ips[0])
-        if server_route.dev == self.tun_name:
-            raise PlatformError(
-                "macOS server bypass route verification failed: "
-                f"{self.server_ips[0]} still uses {self.tun_name}"
-            )
+        for ip in dict.fromkeys(self.server_ips):
+            if _mac_route_get(ip).dev == self.tun_name:
+                raise PlatformError(f"macOS server bypass failed: {ip} still uses {self.tun_name}")
 
     def cleanup(self) -> None:
-        if self.dns_manager is not None:
-            self.dns_manager.cleanup()
-
-        for network in ("0.0.0.0", "128.0.0.0"):
+        for network in self.split_routes:
             run(
                 ["route", "-n", "delete", "-net", network, "-netmask", "128.0.0.0"],
                 check=False,
             )
+        self.split_routes.clear()
 
         for server_ip in self.bypassed_ips:
             run(["route", "-n", "delete", "-host", server_ip], check=False)
+        self.bypassed_ips.clear()
+        if self.dns_manager is not None:
+            self.dns_manager.cleanup()
 
 
 @dataclass

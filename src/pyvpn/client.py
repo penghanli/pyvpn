@@ -12,6 +12,7 @@ import ssl
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -101,8 +102,9 @@ class ClientUdpProtocol(asyncio.DatagramProtocol):
 
 
 class VpnClient:
-    def __init__(self, config: ClientConfig):
+    def __init__(self, config: ClientConfig, *, on_ready: Callable[[], None] | None = None):
         self.config = config
+        self.on_ready = on_ready
         self.tun: TunDevice | None = None
         self.tun_writer: OrderedTunWriter | None = None
         self.network: LinuxClientNetwork | MacClientNetwork | WindowsClientNetwork | None = None
@@ -221,6 +223,8 @@ class VpnClient:
             self.server_udp_addr = (self.session.udp_host, self.session.udp_port)
             await self._await_udp_ready()
             self._write_ready_file()
+            if self.on_ready:
+                self.on_ready()
             print("VPN tunnel is running", flush=True)
 
             tasks = [
@@ -233,28 +237,29 @@ class VpnClient:
             ]
             if isinstance(self.network, WindowsClientNetwork):
                 tasks.append(asyncio.create_task(self.windows_route_health_loop()))
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                if task.exception() is not None:
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
                     task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             try:
-                await write_frame(writer, {"type": "disconnect"})
-            except Exception:  # noqa: BLE001
-                pass
-            self._clear_ready_file()
-            writer.close()
-            try:
-                await asyncio.wait_for(writer.wait_closed(), timeout=5)
-            except (ConnectionError, OSError, ssl.SSLError, TimeoutError, EOFError):
-                pass
-            try:
-                await self.cleanup()
+                try:
+                    await asyncio.wait_for(write_frame(writer, {"type": "disconnect"}), timeout=2)
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    self._clear_ready_file()
+                    writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=5)
+                except (ConnectionError, OSError, ssl.SSLError, TimeoutError, EOFError):
+                    pass
             finally:
-                self._clear_ready_file()
+                await self.cleanup()
 
     async def _await_udp_ready(self) -> None:
         loop = asyncio.get_running_loop()
@@ -488,12 +493,14 @@ class VpnClient:
         self.udp_transport.sendto(data, self.server_udp_addr)
 
     async def cleanup(self) -> None:
-        if self.network is not None:
-            self.network.cleanup()
-        if self.udp_transport is not None:
-            self.udp_transport.close()
-        if self.tun is not None:
-            self.tun.close()
+        try:
+            if self.network is not None:
+                self.network.cleanup()
+        finally:
+            if self.udp_transport is not None:
+                self.udp_transport.close()
+            if self.tun is not None:
+                self.tun.close()
 
 
 def _token_from_arg(value: str | None) -> str:
