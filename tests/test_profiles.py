@@ -169,7 +169,7 @@ def test_client_loads_the_active_profile(tmp_path: Path, monkeypatch) -> None:
     captured = []
 
     class FakeClient:
-        def __init__(self, config):
+        def __init__(self, config, *, on_ready=None):
             captured.append(config)
 
         async def run(self):
@@ -190,7 +190,7 @@ def test_client_can_select_a_saved_server_id(tmp_path: Path, monkeypatch) -> Non
     captured = []
 
     class FakeClient:
-        def __init__(self, config):
+        def __init__(self, config, *, on_ready=None):
             captured.append(config)
 
         async def run(self):
@@ -207,7 +207,7 @@ def test_legacy_direct_client_arguments_still_work(monkeypatch) -> None:
     captured = []
 
     class FakeClient:
-        def __init__(self, config):
+        def __init__(self, config, *, on_ready=None):
             captured.append(config)
 
         async def run(self):

@@ -41,6 +41,17 @@ UDP_KEEPALIVE_INTERVAL = 10.0
 UDP_STALE_TIMEOUT = 40.0
 WINDOWS_ROUTE_CHECK_INTERVAL = 10.0
 WINDOWS_ROUTE_FAILURE_LIMIT = 2
+WINDOWS_ROUTE_REPAIR_LIMIT = 3
+WINDOWS_UDP_INTERVAL = 4.0
+WINDOWS_UDP_QUIET = 8.0
+WINDOWS_UDP_PROBE_TIMEOUT = 3.0
+WINDOWS_UDP_REBIND_TIMEOUT = 6.0
+WINDOWS_HEARTBEAT_INTERVAL = 10.0
+WINDOWS_HEARTBEAT_TIMEOUT = 8.0
+WINDOWS_HEARTBEAT_GRACE = 22.0
+WINDOWS_REAUTH_TIMEOUT = 6.0
+WINDOWS_REAUTH_DELAYS = (0.5, 1.5)
+WINDOWS_REAUTH_COOLDOWN = 20.0
 CLI_RECONNECT_DELAYS = (1, 2, 4, 8, 15, 30)
 
 
@@ -93,12 +104,36 @@ class ClientSession:
 class ClientUdpProtocol(asyncio.DatagramProtocol):
     def __init__(self, client: "VpnClient"):
         self.client = client
+        self.transport = None
+
+    def connection_made(self, transport) -> None:
+        self.transport = transport
 
     def datagram_received(self, data: bytes, addr) -> None:
-        self.client.handle_udp_datagram(data, addr)
+        # A late reply on the previous socket cannot confirm a replacement path.
+        if self.transport is self.client.udp_transport:
+            self.client.handle_udp_datagram(data, addr)
 
     def error_received(self, exc: Exception) -> None:
-        print(f"UDP error: {exc}")
+        if self.transport is self.client.udp_transport:
+            self.client._report_udp_error(exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if self.transport is self.client.udp_transport:
+            self.client.udp_transport = None
+            self.client._udp_closed.set()
+
+
+async def _run_until_first(*coroutines) -> None:
+    tasks = [asyncio.create_task(coro) for coro in coroutines]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class VpnClient:
@@ -113,7 +148,11 @@ class VpnClient:
         self.server_udp_addr: tuple[str, int] | None = None
         self._stop = asyncio.Event()
         self._udp_received = asyncio.Event()
+        self._udp_closed = asyncio.Event()
         self._last_udp_received: float | None = None
+        self._last_udp_error = -float("inf")
+        self._check_routes = asyncio.Event()
+        self._control_writer: asyncio.StreamWriter | None = None
 
     async def run(self) -> None:
         self._clear_ready_file()
@@ -148,25 +187,7 @@ class VpnClient:
             )
         print(f"resolved server IPv4: {server_ip}", flush=True)
         try:
-            reader, writer = await asyncio.wait_for(
-                self._open_control(server_ip), timeout=CONTROL_CONNECT_TIMEOUT
-            )
-        except TimeoutError as exc:
-            raise TunnelUnavailableError("control connection timed out") from exc
-        try:
-            await self._send_hello(writer)
-            accept = await asyncio.wait_for(read_frame(reader), timeout=CONTROL_ACCEPT_TIMEOUT)
-            if accept.get("type") == "error":
-                message = str(accept.get("message", "server rejected client"))
-                if message == "authentication failed":
-                    message = (
-                        "authentication failed: server rejected the shared token "
-                        f"(client token_id={token_identifier(self.config.token)})"
-                    )
-                elif message.startswith("server is full:"):
-                    raise TunnelUnavailableError(message)
-                raise AuthenticationError(message)
-            self.session = self._parse_accept(accept, server_ip=server_ip)
+            reader, self.session = await self._authenticate(server_ip)
             if current_platform == "Windows" and self.config.guard_data_dir:
                 from .windows_guard import WindowsPublicGuard
 
@@ -217,65 +238,107 @@ class VpnClient:
             print("client routes and DNS configured", flush=True)
 
             self.tun_writer = OrderedTunWriter(self.tun, "client")
-            self.udp_transport, _ = await create_udp_endpoint(
-                lambda: ClientUdpProtocol(self), ("0.0.0.0", 0)
-            )
+            await self._replace_udp_endpoint()
             self.server_udp_addr = (self.session.udp_host, self.session.udp_port)
             await self._await_udp_ready()
-            self._write_ready_file()
-            if self.on_ready:
-                self.on_ready()
+            self._mark_ready()
             print("VPN tunnel is running", flush=True)
 
             tasks = [
-                asyncio.create_task(self.tun_to_udp_loop()),
-                asyncio.create_task(self.tun_writer.run()),
-                asyncio.create_task(self.control_heartbeat_loop(reader, writer)),
-                asyncio.create_task(self.udp_keepalive_loop()),
-                asyncio.create_task(self.stop_file_loop()),
-                asyncio.create_task(self._stop.wait()),
+                self.tun_to_udp_loop(),
+                self.tun_writer.run(),
+                self.stop_file_loop(),
+                self._stop.wait(),
             ]
             if isinstance(self.network, WindowsClientNetwork):
-                tasks.append(asyncio.create_task(self.windows_route_health_loop()))
-            try:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    task.result()
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                tasks.extend((self.windows_route_health_loop(), self._windows_link(reader, server_ip)))
+            else:
+                tasks.extend((
+                    self.control_heartbeat_loop(reader, self._control_writer),
+                    self.udp_keepalive_loop(),
+                ))
+            await _run_until_first(*tasks)
         finally:
+            self._clear_ready_file()
             try:
-                try:
-                    await asyncio.wait_for(write_frame(writer, {"type": "disconnect"}), timeout=2)
-                except Exception:  # noqa: BLE001
-                    pass
-                finally:
-                    self._clear_ready_file()
-                    writer.close()
-                try:
-                    await asyncio.wait_for(writer.wait_closed(), timeout=5)
-                except (ConnectionError, OSError, ssl.SSLError, TimeoutError, EOFError):
-                    pass
+                await self._close_control()
             finally:
                 await self.cleanup()
 
-    async def _await_udp_ready(self) -> None:
+    async def _authenticate(self, server_ip: str) -> tuple[asyncio.StreamReader, ClientSession]:
+        try:
+            reader, self._control_writer = await asyncio.wait_for(
+                self._open_control(server_ip), timeout=CONTROL_CONNECT_TIMEOUT
+            )
+        except asyncio.TimeoutError as exc:
+            raise TunnelUnavailableError("control connection timed out") from exc
+        await self._send_hello(self._control_writer)
+        accept = await asyncio.wait_for(read_frame(reader), timeout=CONTROL_ACCEPT_TIMEOUT)
+        if accept.get("type") == "error":
+            message = str(accept.get("message", "server rejected client"))
+            if message == "authentication failed":
+                message = (
+                    "authentication failed: server rejected the shared token "
+                    f"(client token_id={token_identifier(self.config.token)})"
+                )
+            elif message.startswith("server is full:"):
+                raise TunnelUnavailableError(message)
+            raise AuthenticationError(message)
+        return reader, self._parse_accept(accept, server_ip=server_ip)
+
+    async def _close_control(self) -> None:
+        writer, self._control_writer = self._control_writer, None
+        if writer is None:
+            return
+        try:
+            await asyncio.wait_for(write_frame(writer, {"type": "disconnect"}), timeout=2)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout=5)
+        except (ConnectionError, OSError, ssl.SSLError, TimeoutError, EOFError):
+            pass
+
+    def _abort_control(self) -> None:
+        writer, self._control_writer = self._control_writer, None
+        if writer is not None:
+            writer.transport.abort()
+
+    def _mark_ready(self) -> None:
+        self._write_ready_file()
+        if self.on_ready:
+            self.on_ready()
+
+    async def _replace_udp_endpoint(self) -> None:
+        previous = self.udp_transport
+        self.udp_transport, _ = await create_udp_endpoint(
+            lambda: ClientUdpProtocol(self), ("0.0.0.0", 0)
+        )
+        self._udp_closed.clear()
+        if previous is not None:
+            previous.close()
+
+    async def _probe_udp(self, timeout: float) -> bool:
+        self._udp_received.clear()
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + UDP_PROBE_TIMEOUT
+        deadline = loop.time() + timeout
         while not self._udp_received.is_set():
-            self._send_udp(PACKET_TYPE_KEEPALIVE, b"")
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
+            self._send_udp(PACKET_TYPE_KEEPALIVE, b"")
             try:
                 await asyncio.wait_for(
                     self._udp_received.wait(), timeout=min(UDP_PROBE_INTERVAL, remaining)
                 )
-            except TimeoutError:
+            except asyncio.TimeoutError:
                 pass
-        if not self._udp_received.is_set():
+        return self._udp_received.is_set()
+
+    async def _await_udp_ready(self) -> None:
+        if not await self._probe_udp(UDP_PROBE_TIMEOUT):
             raise TunnelUnavailableError(
                 "UDP tunnel did not respond; check outbound UDP to "
                 f"{self.server_udp_addr[0]}:{self.server_udp_addr[1]}"
@@ -285,6 +348,132 @@ class VpnClient:
     def _check_udp_health(self, now: float) -> None:
         if self._last_udp_received is not None and now - self._last_udp_received > UDP_STALE_TIMEOUT:
             raise TunnelUnavailableError("UDP tunnel stopped responding; reconnecting")
+
+    async def _windows_link(self, reader: asyncio.StreamReader, server_ip: str) -> None:
+        last_reauth = -float("inf")
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                await _run_until_first(
+                    self._windows_heartbeat(reader, self._control_writer),
+                    self._windows_udp_watch(),
+                )
+                return
+            except (TunnelUnavailableError, OSError, EOFError, asyncio.TimeoutError) as exc:
+                self._clear_ready_file()
+                # The server discards the session on control EOF. Do not wait for
+                # TLS shutdown on a failed link or recreate Wintun just to log in.
+                self._abort_control()
+                if (
+                    not self.config.guard_data_dir
+                    or loop.time() - last_reauth < WINDOWS_REAUTH_COOLDOWN
+                ):
+                    raise
+                self._recovery_log(
+                    f"connection interrupted: {type(exc).__name__}: {exc}; "
+                    "trying in-place Windows reconnect", error=True,
+                )
+            reader = await self._reauthenticate_windows(server_ip)
+            last_reauth = loop.time()
+
+    async def _retry_windows_control(self, server_ip: str):
+        # Wi-Fi handover can report immediate "network unreachable" before
+        # Windows has a default route. All attempts share one short deadline.
+        for delay in WINDOWS_REAUTH_DELAYS:
+            try:
+                return await self._authenticate(server_ip)
+            except (OSError, EOFError):
+                self._abort_control()
+                await asyncio.sleep(delay)
+        return await self._authenticate(server_ip)
+
+    async def _reauthenticate_windows(self, server_ip: str) -> asyncio.StreamReader:
+        from .windows_guard import WindowsPublicGuard
+
+        previous = self.session
+        self.server_udp_addr = None
+        self._check_routes.set()
+        try:
+            reader, session = await asyncio.wait_for(
+                self._retry_windows_control(server_ip), timeout=WINDOWS_REAUTH_TIMEOUT
+            )
+        except (OSError, EOFError, asyncio.TimeoutError):
+            self._abort_control()
+            raise
+        if (
+            session.client_vip != previous.client_vip
+            or session.server_vip != previous.server_vip
+            or session.udp_host != previous.udp_host
+            or session.udp_port != previous.udp_port
+            or session.dns != previous.dns
+        ):
+            raise TunnelUnavailableError("server network settings changed; rebuilding tunnel")
+        guard = WindowsPublicGuard(Path(self.config.guard_data_dir))
+        if not await asyncio.to_thread(guard.active):
+            raise PlatformError("public guard is inactive; rebuilding tunnel")
+
+        # Only the adapter and routes survive reauthentication. Use the fresh
+        # session's keys, sequence and replay window and require a new UDP reply.
+        self.session = session
+        self._last_udp_received = None
+        self.server_udp_addr = (session.udp_host, session.udp_port)
+        if self.udp_transport is None:
+            await self._replace_udp_endpoint()
+        await self._await_udp_ready()
+        self._mark_ready()
+        self._recovery_log("Windows tunnel recovered without reopening Wintun")
+        return reader
+
+    async def _windows_heartbeat(self, reader, writer) -> None:
+        while True:
+            # Start reading during the idle interval so TCP EOF wakes us immediately.
+            response = asyncio.create_task(read_frame(reader))
+            try:
+                done, _ = await asyncio.wait([response], timeout=WINDOWS_HEARTBEAT_INTERVAL)
+                if not done:
+                    await asyncio.wait_for(
+                        write_frame(writer, {"type": "heartbeat"}), timeout=WINDOWS_HEARTBEAT_TIMEOUT
+                    )
+                    done, _ = await asyncio.wait([response], timeout=WINDOWS_HEARTBEAT_TIMEOUT)
+                if not done:
+                    # Keep the same partially read frame. The UDP monitor independently
+                    # bounds outages when the data path is also silent.
+                    self._recovery_log("Windows heartbeat delayed; keeping the tunnel open")
+                    await asyncio.wait_for(response, timeout=WINDOWS_HEARTBEAT_GRACE)
+                    self._recovery_log("Windows heartbeat recovered")
+                self._validate_heartbeat(response.result())
+            finally:
+                response.cancel()
+                await asyncio.gather(response, return_exceptions=True)
+
+    async def _windows_udp_watch(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                await asyncio.wait_for(self._udp_closed.wait(), timeout=WINDOWS_UDP_INTERVAL)
+            except asyncio.TimeoutError:
+                last_rx = self._last_udp_received
+                if last_rx is not None and loop.time() - last_rx < WINDOWS_UDP_QUIET:
+                    self._send_udp(PACKET_TYPE_KEEPALIVE, b"")
+                    continue
+                self._check_routes.set()
+                if await self._probe_udp(WINDOWS_UDP_PROBE_TIMEOUT):
+                    continue
+            self._clear_ready_file()
+            self._recovery_log(
+                "connection interrupted: refreshing local UDP socket in the same session", error=True
+            )
+            # Never reset the send sequence or replay window on a socket change.
+            await self._replace_udp_endpoint()
+            if not await self._probe_udp(WINDOWS_UDP_REBIND_TIMEOUT):
+                raise TunnelUnavailableError("Windows UDP path did not recover after socket refresh")
+            self._write_ready_file()
+            self._recovery_log("Windows UDP path recovered without reconnecting")
+
+    @staticmethod
+    def _recovery_log(message: str, *, error: bool = False) -> None:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        print(f"[{stamp}] {message}", file=sys.stderr if error else sys.stdout, flush=True)
 
     def _write_ready_file(self) -> None:
         if not self.config.ready_file:
@@ -327,8 +516,7 @@ class VpnClient:
         expected = normalize_fingerprint(self.config.cert_fingerprint)
         actual = normalize_fingerprint(certificate_fingerprint(cert_der))
         if actual != expected:
-            writer.close()
-            await writer.wait_closed()
+            writer.transport.abort()
             raise AuthenticationError(f"server certificate fingerprint mismatch: {actual}")
         return reader, writer
 
@@ -411,20 +599,37 @@ class VpnClient:
                 failures += 1
                 if failures >= WINDOWS_ROUTE_FAILURE_LIMIT:
                     try:
-                        await asyncio.to_thread(self.network.repair)
+                        # Cancellation cannot stop a running PowerShell command.
+                        # Finish the mutation before cleanup removes these routes.
+                        repair = asyncio.create_task(asyncio.to_thread(self.network.repair))
+                        try:
+                            await asyncio.shield(repair)
+                        finally:
+                            await asyncio.gather(repair, return_exceptions=True)
                         await asyncio.to_thread(self.network.verify)
                     except PlatformError as repair_exc:
-                        raise TunnelUnavailableError(
-                            f"Windows route or DNS changed: {repair_exc}"
-                        ) from repair_exc
-                    print("Windows route and DNS repaired after network change", flush=True)
-                    self._send_udp(PACKET_TYPE_KEEPALIVE, b"")
-                    failures = 0
+                        repairs = failures - WINDOWS_ROUTE_FAILURE_LIMIT + 1
+                        if repairs >= WINDOWS_ROUTE_REPAIR_LIMIT:
+                            raise TunnelUnavailableError(
+                                f"Windows route or DNS changed: {repair_exc}"
+                            ) from repair_exc
+                        self._recovery_log(f"Windows route repair {repairs} failed; retrying in place")
+                    else:
+                        self._recovery_log("Windows route and DNS repaired after network change")
+                        self._send_udp(PACKET_TYPE_KEEPALIVE, b"")
+                        failures = 0
                 else:
-                    print(f"Windows route check failed; checking again: {exc}", flush=True)
+                    self._recovery_log(f"Windows route check failed; checking again: {exc}")
             else:
                 failures = 0
-            await asyncio.sleep(WINDOWS_ROUTE_CHECK_INTERVAL)
+            delay = WINDOWS_ROUTE_CHECK_INTERVAL
+            if failures:
+                delay = min(delay, 2.0 * failures)
+            try:
+                await asyncio.wait_for(self._check_routes.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+            self._check_routes.clear()
 
     def handle_udp_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         session = self.session
@@ -454,10 +659,14 @@ class VpnClient:
             await asyncio.sleep(15)
             await write_frame(writer, {"type": "heartbeat"})
             response = await asyncio.wait_for(read_frame(reader), timeout=10)
-            if response.get("type") == "error":
-                raise ProtocolError(str(response.get("message", "server error")))
-            if response.get("type") != "heartbeat":
-                raise ProtocolError("server did not acknowledge heartbeat")
+            self._validate_heartbeat(response)
+
+    @staticmethod
+    def _validate_heartbeat(response: dict) -> None:
+        if response.get("type") == "error":
+            raise ProtocolError(str(response.get("message", "server error")))
+        if response.get("type") != "heartbeat":
+            raise ProtocolError("server did not acknowledge heartbeat")
 
     async def udp_keepalive_loop(self) -> None:
         while True:
@@ -490,7 +699,18 @@ class VpnClient:
             plaintext,
             self.session.c2s_cipher,
         )
-        self.udp_transport.sendto(data, self.server_udp_addr)
+        try:
+            self.udp_transport.sendto(data, self.server_udp_addr)
+        except OSError as exc:
+            if not isinstance(self.network, WindowsClientNetwork):
+                raise
+            self._report_udp_error(exc)
+
+    def _report_udp_error(self, exc: Exception) -> None:
+        now = time.monotonic()
+        if now - self._last_udp_error >= 5:
+            self._recovery_log(f"UDP error: {exc}")
+            self._last_udp_error = now
 
     async def cleanup(self) -> None:
         try:
@@ -554,7 +774,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def async_main(argv: list[str] | None = None) -> None:
+async def async_main(
+    argv: list[str] | None = None, *, on_ready: Callable[[], None] | None = None
+) -> None:
     args = build_parser().parse_args(argv)
     profile = None
     if args.profiles:
@@ -599,7 +821,7 @@ async def async_main(argv: list[str] | None = None) -> None:
         server_ip_override=args.server_ip_override,
         guard_data_dir=args.guard_data_dir,
     )
-    await VpnClient(config).run()
+    await VpnClient(config, on_ready=on_ready).run()
 
 
 def main() -> None:

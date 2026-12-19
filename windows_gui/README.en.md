@@ -15,11 +15,14 @@ target computer does not need Python or an internet connection.
    bandwidth measurement.
 
 Connected means an authenticated UDP response was received from the server.
-The app first tries to repair routes after a Windows network change and keeps retrying if needed, showing
-"Reconnecting" while it retries, and tolerates a brief failed route check. A pending
-connection can be cancelled.
-This version writes decrypted UDP data to Wintun in order and in batches, and
-reconnects when Wintun writes remain blocked.
+Late control heartbeats do not immediately interrupt the data path. The client sends an
+encrypted keepalive every four seconds. On sustained UDP loss it probes the existing
+path and checks routes before trying a fresh local socket in the same session.
+If the control connection is lost, the client first tries to authenticate again
+on the same node, reusing Wintun only when the network settings match and the guard is active.
+Full retries wait 0.5, 1, 2, 3 and then 5 seconds between attempts, resetting on an
+authenticated UDP response. These delays exclude network and connection setup time.
+Existing application sessions may still disconnect. Cancelling a retry releases the guard.
 
 Before connecting, the GUI installs persistent Windows Firewall rules across all
 interfaces. Except for the VPN virtual source address, only the selected server IPv4
@@ -27,7 +30,7 @@ is exempted; other public IPv4 and IPv6 destinations, including public DNS, are 
 LAN DNS and DHCP remain available for network handover and hostname refresh. The rules stay active through retries and a worker
 crash; they are removed on an intentional disconnect or with the Release protection button.
 Profiles containing `bypass_ips` cannot connect in this mode. There is no automatic server
-switching, so the VPN exit IP remains the same if reconnecting to the same server.
+switching. The actual exit IP depends on the server.
 Latency testing is disabled while the guard is active and the VPN is disconnected;
 after connection, latency tests run through the active VPN.
 

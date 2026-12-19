@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import ssl
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from pyvpn import client as client_module
 from pyvpn import server as server_module
 
+from pyvpn.cert import generate_self_signed
+from pyvpn.client import ClientConfig, VpnClient
 from pyvpn.constants import CONTROL_VERSION
 from pyvpn.framing import read_frame, write_frame
 from pyvpn.constants import PACKET_TYPE_KEEPALIVE
 from pyvpn.crypto import TunnelCipher, new_session_keys
 from pyvpn.packet import open_packet, seal_packet
 from pyvpn.server import ActiveSession, ServerConfig, VpnServer
+from pyvpn.windows_guard import WindowsPublicGuard
 
 
 def _server_config(token: str) -> ServerConfig:
@@ -163,5 +171,104 @@ def test_server_replaces_previous_session_with_same_client_id() -> None:
                 await writer.wait_closed()
             listener.close()
             await listener.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_windows_recovers_udp_and_control_without_recreating_wintun(monkeypatch, tmp_path):
+    """Real TLS and UDP loopback; no OS adapter, firewall or route mutations."""
+    cert, key, fingerprint = generate_self_signed("localhost", 1)
+    certfile, keyfile = tmp_path / "test.crt", tmp_path / "test.key"
+    certfile.write_bytes(cert)
+    keyfile.write_bytes(key)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(certfile, keyfile)
+    ready_file = tmp_path / "ready"
+    tun = Mock()
+
+    async def idle_read():
+        await asyncio.Future()
+
+    tun.read_batch = idle_read
+    tun.name = "test-wintun"
+    create_tun = Mock(return_value=tun)
+    monkeypatch.setattr(client_module, "platform", SimpleNamespace(system=lambda: "Windows"))
+    monkeypatch.setattr(client_module, "create_tun", create_tun)
+    monkeypatch.setattr(client_module, "require_windows_admin", lambda: None)
+    monkeypatch.setattr(VpnClient, "_install_signal_handlers", lambda _: None)
+    for method in ("setup", "verify", "repair", "cleanup"):
+        monkeypatch.setattr(client_module.WindowsClientNetwork, method, Mock())
+    monkeypatch.setattr(WindowsPublicGuard, "enable", Mock())
+    monkeypatch.setattr(WindowsPublicGuard, "active", Mock(return_value=True))
+    monkeypatch.setattr(WindowsPublicGuard, "disable", Mock())
+    monkeypatch.setattr(client_module, "WINDOWS_UDP_INTERVAL", 0.02)
+    monkeypatch.setattr(client_module, "WINDOWS_UDP_QUIET", 0.06)
+    monkeypatch.setattr(client_module, "WINDOWS_UDP_PROBE_TIMEOUT", 0.06)
+    monkeypatch.setattr(client_module, "UDP_PROBE_INTERVAL", 0.01)
+
+    async def scenario():
+        server = VpnServer(_server_config("local-test-only"))
+        server.udp_transport, _ = await client_module.create_udp_endpoint(
+            lambda: server_module.ServerUdpProtocol(server), ("127.0.0.1", 0)
+        )
+        server.config.udp_port = server.udp_transport.get_extra_info("sockname")[1]
+        listener = await asyncio.start_server(server.handle_control, "127.0.0.1", 0, ssl=tls)
+        ready = asyncio.Event()
+        client = VpnClient(ClientConfig(
+            server_host="127.0.0.1", control_port=listener.sockets[0].getsockname()[1],
+            token=server.config.token, cert_fingerprint=fingerprint, client_id="test-install",
+            tun_name=tun.name, mtu=1280, manage_dns=True, bypass_ips=[], stop_file=None,
+            ready_file=str(ready_file), guard_data_dir=str(tmp_path), server_ip_override="127.0.0.1",
+        ), on_ready=ready.set)
+        task = asyncio.create_task(client.run())
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            ready.clear()
+            original = client.session
+            previous = server.sessions_by_id[original.session_id]
+            blocked = previous.client_addr
+            initial_seq = original.tx_seq
+            handle = server.handle_udp_datagram
+            recovered = asyncio.Event()
+
+            def lose_old_port(data, addr):
+                if addr != blocked:
+                    handle(data, addr)
+                    recovered.set()
+
+            monkeypatch.setattr(server, "handle_udp_datagram", lose_old_port)
+            await asyncio.wait_for(recovered.wait(), 4)
+            async def wait_for_reply():
+                while not ready_file.is_file():
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(wait_for_reply(), 2)
+            assert previous.client_addr != blocked
+            assert client.session is original and original.tx_seq > initial_seq
+            assert not ready.is_set() and ready_file.is_file()
+
+            previous.control_writer.transport.abort()
+            await asyncio.wait_for(ready.wait(), 5)
+            assert ready_file.is_file()
+            assert client.session.session_id != original.session_id
+            assert client.session.keys != original.keys
+            assert set(server.sessions_by_id) == {client.session.session_id}
+            assert client._last_udp_received is not None
+            create_tun.assert_called_once()
+            tun.configure_client.assert_called_once()
+            tun.close.assert_not_called()
+            client.network.setup.assert_called_once()
+            client.network.cleanup.assert_not_called()
+            WindowsPublicGuard.enable.assert_called_once()
+            WindowsPublicGuard.active.assert_called_once()
+        finally:
+            client._stop.set()
+            await asyncio.wait_for(task, 5)
+            listener.close()
+            await listener.wait_closed()
+            server.udp_transport.close()
+        assert not ready_file.exists()
+        WindowsPublicGuard.disable.assert_not_called()
+        tun.close.assert_called_once()
 
     asyncio.run(scenario())

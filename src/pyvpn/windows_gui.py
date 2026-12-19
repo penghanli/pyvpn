@@ -43,7 +43,7 @@ from .windows_app import (
 from .windows_guard import WindowsPublicGuard
 
 
-RECONNECT_DELAYS = (1, 2, 4, 8, 15, 30)
+RECONNECT_DELAYS = (0.5, 1, 2, 3, 5)
 GUARD_STATUS_INTERVAL = 30
 DEFAULT_GUI_TUN_NAME = "LocalNetwork"
 
@@ -183,6 +183,10 @@ def _run_client_with_retries(client_args: list[str], stop_file: Path) -> int:
             pass
         return True
 
+    def reset_backoff() -> None:
+        nonlocal attempt
+        attempt = 0
+
     attempt = 0
     while True:
         if stop_requested():
@@ -190,7 +194,7 @@ def _run_client_with_retries(client_args: list[str], stop_file: Path) -> int:
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
         print(f"[{timestamp}] connection attempt {attempt + 1}", flush=True)
         try:
-            asyncio.run(client_async_main(client_args))
+            asyncio.run(client_async_main(client_args, on_ready=reset_backoff))
             return 0
         except (
             TunnelUnavailableError,
@@ -206,7 +210,8 @@ def _run_client_with_retries(client_args: list[str], stop_file: Path) -> int:
             attempt += 1
             timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
             print(
-                f"[{timestamp}] connection interrupted: {exc}; retrying in {delay}s",
+                f"[{timestamp}] connection interrupted: {type(exc).__name__}: {exc}; "
+                f"retrying in {delay}s",
                 file=sys.stderr,
                 flush=True,
             )
