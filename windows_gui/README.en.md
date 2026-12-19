@@ -34,6 +34,10 @@ switching. The actual exit IP depends on the server.
 Latency testing is disabled while the guard is active and the VPN is disconnected;
 after connection, latency tests run through the active VPN.
 
+If an older build reports invalid address prefixes in `New-NetFirewallRule` (0x80070057),
+exit the app and replace the EXE with r10 or later, keeping `pyvpn-data`. There is no
+need to disable IPv6 or Windows Firewall or to redeploy the server.
+
 If the EXE cannot open, recover internet access in an elevated PowerShell:
 
 ```powershell

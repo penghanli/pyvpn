@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Mapping
 
 
-WINDOWS_APP_VERSION = "0.1.0-r9"
+WINDOWS_APP_VERSION = "0.1.0-r10"
 LOG_MAX_BYTES = 5 * 1024 * 1024
 
 

@@ -26,21 +26,28 @@ _LOCAL_V4 = (
 _LOCAL_V6 = ("::1/128", "fc00::/7", "fe80::/10", "ff00::/8")
 
 
-def _blocked_networks(version: int, exceptions: list[str]) -> list[str]:
-    base = ipaddress.ip_network("0.0.0.0/0" if version == 4 else "::/0")
-    allowed = list(ipaddress.collapse_addresses(ipaddress.ip_network(value) for value in exceptions))
-    blocked = [base]
-    for exception in allowed:
-        next_blocked = []
-        for network in blocked:
-            if not network.overlaps(exception):
-                next_blocked.append(network)
-            elif network.subnet_of(exception):
-                continue
-            elif exception.subnet_of(network):
-                next_blocked.extend(network.address_exclude(exception))
-        blocked = next_blocked
-    return [str(network) for network in blocked]
+def _blocked_ranges(version: int, exceptions: list[str]) -> list[str]:
+    """Emit the complement as NetSecurity host/range values, never CIDR prefixes."""
+    network = ipaddress.IPv4Network if version == 4 else ipaddress.IPv6Network
+    address = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
+    blocked = []
+
+    def add(first: int, last: int) -> None:
+        if first < last:
+            blocked.append(f"{address(first)}-{address(last)}")
+        elif first == last:
+            blocked.append(str(address(first)))
+
+    # The unspecified address is not a host. In particular, subtracting ::1
+    # from ::/0 used to generate ::/128, rejected by some NetSecurity versions.
+    cursor = 1
+    for allowed in sorted(network(value) for value in exceptions):
+        add(cursor, int(allowed.network_address) - 1)
+        cursor = max(cursor, int(allowed.broadcast_address) + 1)
+    add(cursor, int(network((0, 0)).broadcast_address))
+    if not blocked:
+        raise PlatformError("no addresses left for the public network guard")
+    return blocked
 
 
 def _ps_array(values: list[str]) -> str:
@@ -109,18 +116,18 @@ $effective = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name '{self.prefix}
             permitted = [str(ipaddress.IPv4Address(ip)) + "/32" for ip in server_ips]
         except ipaddress.AddressValueError as exc:
             raise PlatformError("the public network guard requires IPv4 server addresses") from exc
-        blocked_v4 = _blocked_networks(4, [*_LOCAL_V4, *permitted])
-        blocked_v6 = _blocked_networks(6, list(_LOCAL_V6))
-        local_v4 = ["0.0.0.0/0"]
+        blocked_v4 = _blocked_ranges(4, [*_LOCAL_V4, *permitted])
+        blocked_v6 = _blocked_ranges(6, list(_LOCAL_V6))
+        local_v4 = ["Any"]
         if tunnel_vip:
             try:
-                local_v4 = _blocked_networks(4, [str(ipaddress.IPv4Address(tunnel_vip)) + "/32"])
+                local_v4 = _blocked_ranges(4, [str(ipaddress.IPv4Address(tunnel_vip)) + "/32"])
             except ipaddress.AddressValueError as exc:
                 raise PlatformError("the public network guard requires an IPv4 tunnel address") from exc
         generation = uuid.uuid4().hex[:12]
         names = [f"{self.prefix}{generation}-v4", f"{self.prefix}{generation}-v6"]
         rules = []
-        for family, remote, local in ((4, blocked_v4, local_v4), (6, blocked_v6, ["::/0"])):
+        for family, remote, local in ((4, blocked_v4, local_v4), (6, blocked_v6, ["Any"])):
             name = f"{self.prefix}{generation}-v{family}"
             rules.append(
                 f"New-NetFirewallRule -Name '{name}' -DisplayName 'pyvpn public guard IPv{family}' "

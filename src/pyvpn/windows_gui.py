@@ -395,7 +395,13 @@ class PyVpnWindowsApp(DesktopApp):
             self.guard_status_revision += 1
         except (OSError, PlatformError) as exc:
             self._log_guard_event(self.paths.error_log, f"public guard activation failed: {exc}")
-            messagebox.showerror("无法启用断线保护", str(exc), parent=self.root)
+            detail = str(exc)
+            if "New-NetFirewallRule" in detail and "0x80070057" in detail.lower():
+                detail = (
+                    "Windows 防火墙拒绝了断线保护规则参数（0x80070057）。\n"
+                    "已取消连接，尚未向服务器认证。请点击“查看日志”检查 client.err.log。"
+                )
+            messagebox.showerror("无法启用断线保护", detail, parent=self.root)
             return
         self._log_guard_event(self.paths.log, f"public guard active: control server {server_ip}")
         for stale in (self.paths.stop, self.paths.ready, self.paths.pid):

@@ -63,6 +63,9 @@ Windows 离线包根目录，程序会优先复用
 
 ## 连接故障
 
+旧版在“无法启用断线保护”中报告 `New-NetFirewallRule` 地址前缀无效（`0x80070057`）时，
+请退出旧程序，保留 `pyvpn-data` 并替换为 r10 或更新的 EXE。无需关闭 IPv6、防火墙或重新部署服务端。
+
 如果显示“已连接”但网页打不开，在管理员 PowerShell 中检查：
 
 ```powershell
@@ -89,7 +92,7 @@ python windows_gui\build.py
 
 - `pyvpn.exe`
 - `pyvpn.exe.sha256`
-- `pyvpn-windows-x64-0.1.0-r9.zip`
+- `pyvpn-windows-x64-0.1.0-r10.zip`
 
 构建脚本固定并校验 Wintun 0.14.1 官方压缩包，使用 PyInstaller
 `--onefile --windowed --uac-admin`。当前构建没有 Authenticode 商业代码签名；
