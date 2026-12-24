@@ -18,7 +18,11 @@ Connected means an authenticated UDP response was received from the server.
 Late control heartbeats do not immediately interrupt the data path. The client sends an
 encrypted keepalive every four seconds. On sustained UDP loss it probes the existing
 path and checks routes before trying a fresh local socket in the same session.
-If the control connection is lost, the client first tries to authenticate again
+As of r11, the background route and DNS check allows 30 seconds. A PowerShell timeout
+logs `Windows route check inconclusive` and schedules another check. It does not by
+itself trigger route changes or adapter teardown. UDP monitoring runs independently.
+
+If the control connection is lost, the client first tries up to three separately timed logins
 on the same node, reusing Wintun only when the network settings match and the guard is active.
 Full retries wait 0.5, 1, 2, 3 and then 5 seconds between attempts, resetting on an
 authenticated UDP response. These delays exclude network and connection setup time.

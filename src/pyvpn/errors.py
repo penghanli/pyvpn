@@ -13,6 +13,10 @@ class PlatformError(PyVpnError):
     """Raised when the requested platform operation is unsupported or unsafe."""
 
 
+class PowerShellTimeoutError(PlatformError):
+    """A PowerShell command exceeded its deadline without a conclusive result."""
+
+
 class AuthenticationError(PyVpnError):
     """Raised when authentication or certificate pinning fails."""
 

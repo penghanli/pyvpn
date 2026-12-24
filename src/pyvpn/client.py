@@ -19,7 +19,13 @@ from pathlib import Path
 from .auth import certificate_fingerprint, normalize_fingerprint, token_identifier
 from .constants import CONTROL_VERSION, DEFAULT_MTU, PACKET_TYPE_DATA, PACKET_TYPE_KEEPALIVE
 from .crypto import SessionKeys, TunnelCipher
-from .errors import AuthenticationError, PlatformError, ProtocolError, TunnelUnavailableError
+from .errors import (
+    AuthenticationError,
+    PlatformError,
+    PowerShellTimeoutError,
+    ProtocolError,
+    TunnelUnavailableError,
+)
 from .framing import read_frame, write_frame
 from .ingress import OrderedTunWriter
 from .ip import inspect_ipv4
@@ -49,9 +55,10 @@ WINDOWS_UDP_REBIND_TIMEOUT = 6.0
 WINDOWS_HEARTBEAT_INTERVAL = 10.0
 WINDOWS_HEARTBEAT_TIMEOUT = 8.0
 WINDOWS_HEARTBEAT_GRACE = 22.0
-WINDOWS_REAUTH_TIMEOUT = 6.0
+WINDOWS_REAUTH_ATTEMPT_TIMEOUT = 5.0
 WINDOWS_REAUTH_DELAYS = (0.5, 1.5)
-WINDOWS_REAUTH_COOLDOWN = 20.0
+WINDOWS_REAUTH_BURST_WINDOW = 20.0
+WINDOWS_REAUTH_BURST_LIMIT = 3
 CLI_RECONNECT_DELAYS = (1, 2, 4, 8, 15, 30)
 
 
@@ -350,7 +357,7 @@ class VpnClient:
             raise TunnelUnavailableError("UDP tunnel stopped responding; reconnecting")
 
     async def _windows_link(self, reader: asyncio.StreamReader, server_ip: str) -> None:
-        last_reauth = -float("inf")
+        recoveries: list[float] = []
         loop = asyncio.get_running_loop()
         while True:
             try:
@@ -364,28 +371,49 @@ class VpnClient:
                 # The server discards the session on control EOF. Do not wait for
                 # TLS shutdown on a failed link or recreate Wintun just to log in.
                 self._abort_control()
-                if (
-                    not self.config.guard_data_dir
-                    or loop.time() - last_reauth < WINDOWS_REAUTH_COOLDOWN
-                ):
+                if not self.config.guard_data_dir:
                     raise
+                started = loop.time()
+                recoveries = [t for t in recoveries if started - t < WINDOWS_REAUTH_BURST_WINDOW]
+                if len(recoveries) >= WINDOWS_REAUTH_BURST_LIMIT:
+                    raise TunnelUnavailableError(
+                        "repeated Windows link failures; rebuilding tunnel"
+                    ) from exc
+                last_rx = self._last_udp_received
+                age = "unknown" if last_rx is None else f"{started - last_rx:.1f}s"
                 self._recovery_log(
                     f"connection interrupted: {type(exc).__name__}: {exc}; "
-                    "trying in-place Windows reconnect", error=True,
+                    f"last authenticated UDP reply age={age}; trying in-place Windows reconnect",
+                    error=True,
                 )
             reader = await self._reauthenticate_windows(server_ip)
-            last_reauth = loop.time()
+            recoveries.append(loop.time())
+            self._recovery_log(
+                f"Windows tunnel recovered without reopening Wintun in {loop.time() - started:.2f}s"
+            )
 
-    async def _retry_windows_control(self, server_ip: str):
-        # Wi-Fi handover can report immediate "network unreachable" before
-        # Windows has a default route. All attempts share one short deadline.
-        for delay in WINDOWS_REAUTH_DELAYS:
+    async def _retry_windows_control(
+        self, server_ip: str
+    ) -> tuple[asyncio.StreamReader, ClientSession]:
+        # Give each socket a deadline. A stalled handshake must not use up all retries.
+        attempt = 1
+        while True:
             try:
-                return await self._authenticate(server_ip)
-            except (OSError, EOFError):
+                return await asyncio.wait_for(
+                    self._authenticate(server_ip), timeout=WINDOWS_REAUTH_ATTEMPT_TIMEOUT
+                )
+            except (OSError, EOFError, asyncio.TimeoutError, TunnelUnavailableError) as exc:
                 self._abort_control()
-                await asyncio.sleep(delay)
-        return await self._authenticate(server_ip)
+                self._recovery_log(
+                    f"Windows control reconnect attempt {attempt} failed: {type(exc).__name__}",
+                    error=True,
+                )
+                if attempt > len(WINDOWS_REAUTH_DELAYS):
+                    raise TunnelUnavailableError(
+                        f"Windows control reconnect exhausted after {attempt} attempts; rebuilding tunnel"
+                    ) from exc
+                await asyncio.sleep(WINDOWS_REAUTH_DELAYS[attempt - 1])
+                attempt += 1
 
     async def _reauthenticate_windows(self, server_ip: str) -> asyncio.StreamReader:
         from .windows_guard import WindowsPublicGuard
@@ -393,13 +421,7 @@ class VpnClient:
         previous = self.session
         self.server_udp_addr = None
         self._check_routes.set()
-        try:
-            reader, session = await asyncio.wait_for(
-                self._retry_windows_control(server_ip), timeout=WINDOWS_REAUTH_TIMEOUT
-            )
-        except (OSError, EOFError, asyncio.TimeoutError):
-            self._abort_control()
-            raise
+        reader, session = await self._retry_windows_control(server_ip)
         if (
             session.client_vip != previous.client_vip
             or session.server_vip != previous.server_vip
@@ -417,11 +439,13 @@ class VpnClient:
         self.session = session
         self._last_udp_received = None
         self.server_udp_addr = (session.udp_host, session.udp_port)
-        if self.udp_transport is None:
+        if self.udp_transport is None or not await self._probe_udp(WINDOWS_UDP_PROBE_TIMEOUT):
+            self._recovery_log(
+                "Windows control restored but UDP silent; refreshing local socket", error=True
+            )
             await self._replace_udp_endpoint()
-        await self._await_udp_ready()
+            await self._await_udp_ready()
         self._mark_ready()
-        self._recovery_log("Windows tunnel recovered without reopening Wintun")
         return reader
 
     async def _windows_heartbeat(self, reader, writer) -> None:
@@ -591,13 +615,24 @@ class VpnClient:
     async def windows_route_health_loop(self) -> None:
         if not isinstance(self.network, WindowsClientNetwork):
             return
-        failures = 0
+        failures = repairs = 0
         while True:
+            delay = WINDOWS_ROUTE_CHECK_INTERVAL
             try:
                 await asyncio.to_thread(self.network.verify)
+            except PowerShellTimeoutError as exc:
+                # A slow CIM provider says nothing about the route. The independent
+                # UDP monitor still detects traffic loss and can request a recheck.
+                self._recovery_log(f"Windows route check inconclusive: {exc}; will recheck")
             except PlatformError as exc:
                 failures += 1
-                if failures >= WINDOWS_ROUTE_FAILURE_LIMIT:
+                delay = min(delay, 2.0 * failures)
+                if failures < WINDOWS_ROUTE_FAILURE_LIMIT:
+                    self._recovery_log(f"Windows route check failed; checking again: {exc}")
+                elif repairs >= WINDOWS_ROUTE_REPAIR_LIMIT:
+                    raise TunnelUnavailableError(f"Windows route or DNS changed: {exc}") from exc
+                else:
+                    repairs += 1
                     try:
                         # Cancellation cannot stop a running PowerShell command.
                         # Finish the mutation before cleanup removes these routes.
@@ -606,25 +641,20 @@ class VpnClient:
                             await asyncio.shield(repair)
                         finally:
                             await asyncio.gather(repair, return_exceptions=True)
-                        await asyncio.to_thread(self.network.verify)
                     except PlatformError as repair_exc:
-                        repairs = failures - WINDOWS_ROUTE_FAILURE_LIMIT + 1
                         if repairs >= WINDOWS_ROUTE_REPAIR_LIMIT:
                             raise TunnelUnavailableError(
                                 f"Windows route or DNS changed: {repair_exc}"
                             ) from repair_exc
                         self._recovery_log(f"Windows route repair {repairs} failed; retrying in place")
                     else:
-                        self._recovery_log("Windows route and DNS repaired after network change")
-                        self._send_udp(PACKET_TYPE_KEEPALIVE, b"")
-                        failures = 0
-                else:
-                    self._recovery_log(f"Windows route check failed; checking again: {exc}")
+                        # Verify immediately, with the same timeout handling as a normal check.
+                        continue
             else:
-                failures = 0
-            delay = WINDOWS_ROUTE_CHECK_INTERVAL
-            if failures:
-                delay = min(delay, 2.0 * failures)
+                if repairs:
+                    self._recovery_log("Windows route and DNS verified after repair")
+                    self._send_udp(PACKET_TYPE_KEEPALIVE, b"")
+                failures = repairs = 0
             try:
                 await asyncio.wait_for(self._check_routes.wait(), timeout=delay)
             except asyncio.TimeoutError:

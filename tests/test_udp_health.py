@@ -12,7 +12,13 @@ from pyvpn import client as client_module
 from pyvpn.client import ClientConfig, ClientSession, VpnClient
 from pyvpn.constants import CONTROL_VERSION, PACKET_TYPE_DATA, PACKET_TYPE_KEEPALIVE
 from pyvpn.crypto import TunnelCipher, new_session_keys
-from pyvpn.errors import AuthenticationError, PlatformError, ProtocolError, TunnelUnavailableError
+from pyvpn.errors import (
+    AuthenticationError,
+    PlatformError,
+    PowerShellTimeoutError,
+    ProtocolError,
+    TunnelUnavailableError,
+)
 from pyvpn.framing import encode_frame
 from pyvpn.packet import open_packet, seal_packet
 from pyvpn.routes import WindowsClientNetwork
@@ -339,6 +345,80 @@ def test_windows_handover_retries_network_errors_but_not_authentication(monkeypa
     client._authenticate.assert_awaited_once()
 
 
+def test_windows_stalled_handshake_retries_in_place_and_checks_udp(monkeypatch, tmp_path):
+    client, _ = make_client()
+    client.config.guard_data_dir = str(tmp_path)
+    client.config.ready_file = str(tmp_path / "client.ready")
+    original_tun = client.tun
+    stale_writer = Mock()
+    new_session = replace(client.session, session_id=8)
+    monkeypatch.setattr(WindowsPublicGuard, "active", lambda _: True)
+    monkeypatch.setattr(client_module, "WINDOWS_REAUTH_ATTEMPT_TIMEOUT", 0.1)
+    monkeypatch.setattr(client_module, "WINDOWS_REAUTH_DELAYS", (0,))
+
+    async def authenticate(_host):
+        if client._authenticate.await_count == 1:
+            client._control_writer = stale_writer
+            await asyncio.Future()
+        stale_writer.transport.abort.assert_called_once()
+        assert client.server_udp_addr is None
+        return reader, new_session
+
+    async def probe(timeout):
+        assert client.session is new_session
+        assert not Path(client.config.ready_file).exists()
+        return client._replace_udp_endpoint.await_count > 0
+
+    reader = object()
+    client._authenticate = AsyncMock(side_effect=authenticate)
+    client._probe_udp = AsyncMock(side_effect=probe)
+    client._replace_udp_endpoint = AsyncMock()
+    assert asyncio.run(client._reauthenticate_windows("127.0.0.1")) is reader
+    assert client._authenticate.await_count == 2
+    assert client._probe_udp.await_count == 2
+    client._replace_udp_endpoint.assert_awaited_once()
+    assert client.tun is original_tun
+    assert Path(client.config.ready_file).is_file()
+
+
+def test_windows_control_retry_exhaustion_aborts_every_writer(monkeypatch):
+    client, _ = make_client()
+    writers = []
+    monkeypatch.setattr(client_module, "WINDOWS_REAUTH_DELAYS", (0, 0))
+
+    async def interrupted(_host):
+        client._control_writer = Mock()
+        writers.append(client._control_writer)
+        raise ConnectionResetError()
+
+    client._authenticate = interrupted
+    with pytest.raises(TunnelUnavailableError, match="after 3 attempts"):
+        asyncio.run(client._retry_windows_control("127.0.0.1"))
+    assert len(writers) == 3
+    for writer in writers:
+        writer.transport.abort.assert_called_once()
+    assert client._control_writer is None
+
+
+def test_windows_repeated_control_loss_keeps_adapter_but_bounds_recovery(monkeypatch, tmp_path):
+    client, transport = make_client()
+    client.config.guard_data_dir = str(tmp_path)
+    original_tun = client.tun
+    monkeypatch.setattr(WindowsPublicGuard, "active", lambda _: True)
+    monkeypatch.setattr(client_module, "WINDOWS_REAUTH_BURST_LIMIT", 2)
+    client._windows_heartbeat = AsyncMock(side_effect=ConnectionResetError())
+    client._authenticate = AsyncMock(side_effect=[
+        (object(), replace(client.session, session_id=8)),
+        (object(), replace(client.session, session_id=9)),
+    ])
+    client._probe_udp = AsyncMock(return_value=True)
+    client.on_ready = Mock()
+    with pytest.raises(TunnelUnavailableError, match="repeated Windows link failures"):
+        asyncio.run(client._windows_link(object(), "127.0.0.1"))
+    assert client._authenticate.await_count == client.on_ready.call_count == 2
+    assert client.udp_transport is transport and client.tun is original_tun
+
+
 def test_windows_cancel_stops_in_place_recovery(monkeypatch):
     client, _ = make_client()
     client.config.guard_data_dir = "unused"
@@ -486,6 +566,47 @@ def test_windows_worker_retries_route_and_control_failures(
     monkeypatch.setattr(windows_gui, "RECONNECT_DELAYS", (0,))
     assert windows_gui._run_client_with_retries([], tmp_path / "stop") == 0
     assert attempts == 2
+
+
+def test_slow_route_checks_never_repair_or_tear_down_the_tunnel(monkeypatch) -> None:
+    client, transport = make_client()
+    network = WindowsClientNetwork("pyvpn0", ["127.0.0.1"], "10.8.0.1", "1.1.1.1")
+    client.network = network
+    monkeypatch.setattr(client_module, "WINDOWS_ROUTE_CHECK_INTERVAL", 0)
+    slow = PowerShellTimeoutError("PowerShell command timed out")
+    network.verify = Mock(side_effect=[slow] * 10 + [None, RuntimeError("done")])
+    network.repair = Mock()
+    with pytest.raises(RuntimeError, match="done"):
+        asyncio.run(client.windows_route_health_loop())
+    network.repair.assert_not_called()
+    assert not transport.sent
+
+
+def test_verification_timeout_after_repair_waits_for_a_real_result(monkeypatch) -> None:
+    client, transport = make_client()
+    network = WindowsClientNetwork("pyvpn0", ["127.0.0.1"], "10.8.0.1", "1.1.1.1")
+    client.network = network
+    monkeypatch.setattr(client_module, "WINDOWS_ROUTE_CHECK_INTERVAL", 0)
+    drift = PlatformError("server bypass route changed")
+    slow = PowerShellTimeoutError("PowerShell command timed out")
+    network.verify = Mock(side_effect=[drift, drift, slow, slow, None, RuntimeError("done")])
+    network.repair = Mock()
+    with pytest.raises(RuntimeError, match="done"):
+        asyncio.run(client.windows_route_health_loop())
+    network.repair.assert_called_once()
+    assert len(transport.sent) == 1
+
+
+def test_confirmed_route_drift_after_successful_repairs_is_bounded(monkeypatch) -> None:
+    client, _ = make_client()
+    network = WindowsClientNetwork("pyvpn0", ["127.0.0.1"], "10.8.0.1", "1.1.1.1")
+    client.network = network
+    monkeypatch.setattr(client_module, "WINDOWS_ROUTE_CHECK_INTERVAL", 0)
+    network.verify = Mock(side_effect=PlatformError("server bypass route changed"))
+    network.repair = Mock()
+    with pytest.raises(TunnelUnavailableError, match="Windows route or DNS changed"):
+        asyncio.run(asyncio.wait_for(client.windows_route_health_loop(), 3))
+    assert network.repair.call_count == client_module.WINDOWS_ROUTE_REPAIR_LIMIT
 
 
 def test_windows_route_drift_requests_reconnect(monkeypatch) -> None:

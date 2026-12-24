@@ -254,13 +254,26 @@ def test_windows_recovers_udp_and_control_without_recreating_wintun(monkeypatch,
             assert client.session.keys != original.keys
             assert set(server.sessions_by_id) == {client.session.session_id}
             assert client._last_udp_received is not None
+
+            # Another TCP loss just after recovery, this time with a stale UDP mapping.
+            ready.clear()
+            second = client.session
+            previous = server.sessions_by_id[second.session_id]
+            blocked = previous.client_addr
+            previous.control_writer.transport.abort()
+            await asyncio.wait_for(ready.wait(), 5)
+            assert ready_file.is_file()
+            assert client.session.keys != second.keys
+            assert set(server.sessions_by_id) == {client.session.session_id}
+            assert server.sessions_by_id[client.session.session_id].client_addr != blocked
+            assert client._last_udp_received is not None
             create_tun.assert_called_once()
             tun.configure_client.assert_called_once()
             tun.close.assert_not_called()
             client.network.setup.assert_called_once()
             client.network.cleanup.assert_not_called()
             WindowsPublicGuard.enable.assert_called_once()
-            WindowsPublicGuard.active.assert_called_once()
+            assert WindowsPublicGuard.active.call_count == 2
         finally:
             client._stop.set()
             await asyncio.wait_for(task, 5)

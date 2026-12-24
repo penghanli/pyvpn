@@ -9,7 +9,7 @@ import shlex
 import subprocess
 from collections.abc import Sequence
 
-from .errors import PlatformError
+from .errors import PlatformError, PowerShellTimeoutError
 
 
 def require_linux_root() -> None:
@@ -81,7 +81,9 @@ def run_powershell(
     ]
     try:
         result = run(command, check=False, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        if check:
+            raise PowerShellTimeoutError(f"PowerShell command timed out after {timeout:g}s") from exc
         result = subprocess.CompletedProcess(
             command, 124, "", f"PowerShell command timed out after {timeout:g}s"
         )

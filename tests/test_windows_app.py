@@ -10,7 +10,7 @@ from pyvpn import tun
 from pyvpn import routes
 from pyvpn import system
 from pyvpn.client import ClientConfig, VpnClient
-from pyvpn.errors import PlatformError
+from pyvpn.errors import PlatformError, PowerShellTimeoutError
 from pyvpn.windows_app import (
     WINDOWS_APP_VERSION,
     WorkerIdentity,
@@ -188,10 +188,20 @@ def test_powershell_timeout_is_bounded_and_retryable(monkeypatch) -> None:
         raise subprocess.TimeoutExpired(args, timeout)
 
     monkeypatch.setattr(system, "run", timed_out)
-    with pytest.raises(PlatformError, match="timed out after 10s"):
+    with pytest.raises(PowerShellTimeoutError, match="timed out after 10s"):
         system.run_powershell("Find-NetRoute", timeout=10)
     result = system.run_powershell("Remove-NetRoute", check=False, timeout=20)
     assert result.returncode == 124
+
+
+def test_windows_route_check_allows_slow_netsecurity_startup(monkeypatch) -> None:
+    def slow_check(args, *, check, timeout):
+        if timeout < 16:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(system, "run", slow_check)
+    routes.WindowsClientNetwork("pyvpn0", ["192.0.2.1"], "10.8.0.1", "1.1.1.1").verify()
 
 
 def test_system_commands_do_not_open_a_windows_console(monkeypatch) -> None:

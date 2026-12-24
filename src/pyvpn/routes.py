@@ -439,7 +439,8 @@ $tun = Get-NetAdapter -Name $tunName -ErrorAction Stop
 {_windows_physical_default_script()}
 {self._verification_checks_script()}
 """
-        run_powershell(script, timeout=10)
+        # Loading the NetTCPIP and DNS providers alone can take over ten seconds.
+        run_powershell(script, timeout=30)
 
     def repair(self) -> None:
         unique_server_ips = list(dict.fromkeys(self.server_ips))
