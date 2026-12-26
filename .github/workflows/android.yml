@@ -49,3 +49,34 @@ jobs:
             android/dist/${{ steps.package.outputs.apk_name }}
             android/dist/SHA256SUMS
           if-no-files-found: error
+
+  startup:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [28, 35]
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: pyvpn-android-apk
+          path: apk
+      - name: Enable emulator acceleration for the runner
+        run: sudo chown "$USER" /dev/kvm
+      - name: Check the home screen on cold launch and resume
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          script: |
+            adb install -g apk/*.apk
+            adb shell am start -W -n com.penghanli.pyvpn/.MainActivity
+            adb shell uiautomator dump /sdcard/pyvpn-ui.xml
+            adb exec-out cat /sdcard/pyvpn-ui.xml | grep -F 'com.penghanli.pyvpn:id/addButton' > /dev/null
+            adb shell input keyevent KEYCODE_HOME
+            adb shell am start -W -n com.penghanli.pyvpn/.MainActivity
+            adb shell uiautomator dump /sdcard/pyvpn-ui.xml
+            adb exec-out cat /sdcard/pyvpn-ui.xml | grep -F 'com.penghanli.pyvpn:id/addButton' > /dev/null

@@ -1,7 +1,6 @@
 package com.penghanli.pyvpn;
 
 import android.Manifest;
-import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
@@ -103,16 +102,18 @@ public final class MainActivity extends Activity {
     }
 
     @Override
-    @SuppressLint("UnspecifiedRegisterReceiverFlag")
     protected void onStart() {
         super.onStart();
         IntentFilter filter = new IntentFilter(VpnRuntimeState.ACTION_CHANGED);
-        // The signature permission protects this overload on every supported API level.
+        // Android 14 requires an explicit export policy even for a signature permission.
+        int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                ? Context.RECEIVER_NOT_EXPORTED : 0;
         registerReceiver(
                 stateReceiver,
                 filter,
                 VpnRuntimeState.INTERNAL_PERMISSION,
-                null
+                null,
+                flags
         );
         receiverRegistered = true;
     }
