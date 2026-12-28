@@ -92,6 +92,10 @@ def test_public_guard_installs_new_rules_before_removing_old_ones(
     assert script.count("New-NetFirewallRule -Name") == 2
     assert script.index("New-NetFirewallRule -Name") < script.index("Where-Object { $names -notcontains $_.Name }")
     assert "-PolicyStore ActiveStore" in script
+    assert "Get-NetFirewallProfile -PolicyStore ActiveStore" in script
+    assert "$_.Direction -ne 'Outbound'" in script
+    assert script.index("$replacementActive = $true") < script.index("Remove-NetFirewallRule")
+    assert "if (-not $replacementActive)" in script
     assert "-InterfaceType" not in script
     assert "-LocalAddress @(" in script
     assert "-RemotePort 53" not in script

@@ -23,15 +23,17 @@ from .constants import (
     DEFAULT_MTU,
     DEFAULT_SERVER_VIP,
     PACKET_TYPE_DATA,
+    PACKET_TYPE_DISCONNECT,
     PACKET_TYPE_KEEPALIVE,
+    UDP_CONTINUITY,
 )
 from .crypto import SessionKeys, TunnelCipher, new_session_keys
 from .errors import ProtocolError
 from .framing import read_frame, write_frame
 from .ingress import OrderedTunWriter
-from .ip import inspect_ipv4
+from .ip import ipv4_length
 from .nat import LinuxNatManager
-from .packet import open_packet, parse_header, seal_packet
+from .packet import parse_header, seal_packet
 from .replay import ReplayWindow
 from .system import require_linux_root
 from .tun import LinuxTunDevice
@@ -79,6 +81,11 @@ class ActiveSession:
     last_udp_seen: float | None = None
     udp_warning_logged: bool = False
     control_writer: object | None = None
+    udp_continuity: bool = False
+    packed_vip: bytes = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.packed_vip = self.client_vip.packed
 
     def next_seq(self) -> int:
         self.tx_seq += 1
@@ -104,7 +111,7 @@ class VpnServer:
         self.nat: LinuxNatManager | None = None
         self.udp_transport: asyncio.DatagramTransport | None = None
         self.sessions_by_id: dict[int, ActiveSession] = {}
-        self.sessions_by_vip: dict[ipaddress.IPv4Address, ActiveSession] = {}
+        self.sessions_by_vip: dict[bytes, ActiveSession] = {}
         self.client_pool = build_client_pool(
             config.subnet,
             config.server_vip,
@@ -221,12 +228,15 @@ class VpnServer:
                 )
                 return
 
-            client_vip = self._allocate_client_vip()
+            # No await between removing the previous session and claiming its
+            # address. Reauthentication should not invalidate existing routes.
+            client_vip = previous.client_vip if previous is not None else self._allocate_client_vip()
             if client_vip is None:
                 await self._send_error(writer, "server is full: no client address is available")
                 return
 
             keys = new_session_keys()
+            capabilities = hello.get("capabilities")
             session = ActiveSession(
                 session_id=self._new_session_id(),
                 client_id=client_id,
@@ -234,6 +244,7 @@ class VpnServer:
                 keys=keys,
                 c2s_cipher=TunnelCipher(keys.c2s),
                 s2c_cipher=TunnelCipher(keys.s2c),
+                udp_continuity=isinstance(capabilities, list) and UDP_CONTINUITY in capabilities,
             )
             session.control_writer = writer
             self._add_session(session)
@@ -260,11 +271,26 @@ class VpnServer:
                     "dns": [self.config.dns],
                     "mtu": self.config.mtu,
                     "udp_endpoint": endpoint,
+                    "udp_continuity": session.udp_continuity,
                     "crypto": keys.to_json(),
                 },
             )
             print(f"accepted client {client_id} from {peer}")
-            await self._control_loop(reader, writer, session)
+            try:
+                await self._control_loop(reader, writer, session)
+            except (EOFError, OSError):
+                # Only a negotiated, live data path can outlast a transport error.
+                last_udp = session.last_udp_seen
+                if (
+                    session.udp_continuity
+                    and self.sessions_by_id.get(session.session_id) is session
+                    and last_udp is not None
+                    and time.monotonic() - last_udp <= self.config.session_timeout
+                ):
+                    session.control_writer = None
+                    session.last_seen = last_udp
+                    print(f"control lost for {client_id}; keeping authenticated UDP session", flush=True)
+                    session = None  # The UDP timeout or disconnect now owns cleanup.
         except asyncio.IncompleteReadError:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -282,9 +308,11 @@ class VpnServer:
                 session.last_seen = time.monotonic()
                 await write_frame(writer, {"type": "heartbeat", "time": time.time()})
             elif msg_type == "disconnect":
+                self._remove_session(session)
                 await write_frame(writer, {"type": "disconnect"})
                 return
             else:
+                self._remove_session(session)
                 await self._send_error(writer, f"unsupported control frame: {msg_type}")
                 return
 
@@ -293,7 +321,7 @@ class VpnServer:
 
     def _allocate_client_vip(self) -> ipaddress.IPv4Address | None:
         for address in self.client_pool:
-            if address not in self.sessions_by_vip:
+            if address.packed not in self.sessions_by_vip:
                 return address
         return None
 
@@ -305,13 +333,13 @@ class VpnServer:
 
     def _add_session(self, session: ActiveSession) -> None:
         self.sessions_by_id[session.session_id] = session
-        self.sessions_by_vip[session.client_vip] = session
+        self.sessions_by_vip[session.packed_vip] = session
 
     def _remove_session(self, session: ActiveSession) -> None:
         if self.sessions_by_id.get(session.session_id) is session:
             self.sessions_by_id.pop(session.session_id, None)
-        if self.sessions_by_vip.get(session.client_vip) is session:
-            self.sessions_by_vip.pop(session.client_vip, None)
+        if self.sessions_by_vip.get(session.packed_vip) is session:
+            self.sessions_by_vip.pop(session.packed_vip, None)
 
     def handle_udp_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         try:
@@ -319,13 +347,27 @@ class VpnServer:
             session = self.sessions_by_id.get(header.session_id)
             if session is None:
                 return
-            if header.session_id != session.session_id:
-                return
-            header, plaintext = open_packet(data, session.c2s_cipher)
+            plaintext = header.decrypt(data, session.c2s_cipher)
             if not session.replay.accept(header.seq):
                 return
-            session.client_addr = addr
+            if header.packet_type == PACKET_TYPE_DISCONNECT:
+                if session.udp_continuity and not plaintext:
+                    self._remove_session(session)
+                    if session.control_writer is not None:
+                        session.control_writer.close()
+                return
+            if header.packet_type == PACKET_TYPE_DATA:
+                length = ipv4_length(plaintext)
+                if plaintext[12:16] != session.packed_vip:
+                    return
             now = time.monotonic()
+            if session.control_writer is None and now - session.last_seen > self.config.session_timeout:
+                self._remove_session(session)
+                return
+            # Late packets from an old NAT mapping must not redirect replies
+            # away from the new socket. Replay checks still allow reordered data.
+            if header.seq == session.replay.max_seq:
+                session.client_addr = addr
             session.last_seen = now
             if session.last_udp_seen is None:
                 print(f"UDP path established for client {session.client_id}", flush=True)
@@ -338,11 +380,8 @@ class VpnServer:
                 self._send_udp(session, PACKET_TYPE_KEEPALIVE, b"")
                 return
 
-            info = inspect_ipv4(plaintext)
-            if info.source != session.client_vip:
-                return
             if self.tun_writer is not None:
-                self.tun_writer.offer(plaintext[: info.total_length])
+                self.tun_writer.offer(plaintext[:length])
         except ProtocolError:
             return
 
@@ -357,13 +396,13 @@ class VpnServer:
                 processed = 0
                 await asyncio.sleep(0)
             try:
-                info = inspect_ipv4(packet)
+                length = ipv4_length(packet)
             except ProtocolError:
                 continue
-            session = self.sessions_by_vip.get(info.destination)
+            session = self.sessions_by_vip.get(packet[16:20])
             if session is None or session.client_addr is None:
                 continue
-            self._send_udp(session, PACKET_TYPE_DATA, packet[: info.total_length])
+            self._send_udp(session, PACKET_TYPE_DATA, packet[:length])
 
     async def session_timeout_loop(self) -> None:
         while True:

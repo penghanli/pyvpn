@@ -164,6 +164,15 @@ def test_client_prefers_connected_ip_over_stale_server_dns(monkeypatch) -> None:
     assert session.udp_host == "203.0.113.11"
 
 
+def test_guarded_worker_never_follows_dns_changes_on_reconnect(monkeypatch) -> None:
+    lookup = Mock(return_value="203.0.113.99")
+    monkeypatch.setattr(client_module, "resolve_ipv4", lookup)
+    assert client_module._resolve_control_ip("vpn.example.com", "203.0.113.9", pinned=True) == "203.0.113.9"
+    with pytest.raises(PlatformError, match="pinned"):
+        client_module._resolve_control_ip("vpn.example.com", None, pinned=True)
+    lookup.assert_not_called()
+
+
 def test_control_host_is_resolved_again_before_falling_back(monkeypatch) -> None:
     values = iter(["203.0.113.10", "203.0.113.11"])
     monkeypatch.setattr(client_module, "resolve_ipv4", lambda _host: next(values))
@@ -302,7 +311,7 @@ def test_windows_old_socket_cannot_confirm_or_close_new_path():
         old.datagram_received(reply, client.server_udp_addr)
         old.connection_lost(None)
         assert not client._udp_received.is_set()
-        assert not client._udp_closed.is_set()
+        assert not client._udp_wake.is_set()
         assert client.udp_transport is not None
 
     asyncio.run(scenario())
@@ -398,6 +407,59 @@ def test_windows_control_retry_exhaustion_aborts_every_writer(monkeypatch):
     for writer in writers:
         writer.transport.abort.assert_called_once()
     assert client._control_writer is None
+
+
+def test_desktop_control_eof_requires_a_live_udp_path():
+    async def scenario():
+        client, _ = make_client()
+        client.session.udp_continuity = True
+        client._control_writer = Mock()
+        client._last_udp_received = asyncio.get_running_loop().time()
+        client._probe_udp = AsyncMock(return_value=False)
+        client.control_heartbeat_loop = AsyncMock(side_effect=EOFError())
+        with pytest.raises(TunnelUnavailableError, match="UDP unresponsive"):
+            await client._watch_control(None)
+        assert client._control_writer is None
+        client._probe_udp.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_desktop_control_error_does_not_detach_on_protocol_rejection():
+    client, _ = make_client()
+    client.session.udp_continuity = True
+    client._last_udp_received = 1.0
+    client._probe_udp = AsyncMock()
+    client.control_heartbeat_loop = AsyncMock(side_effect=ProtocolError("rejected"))
+    with pytest.raises(ProtocolError, match="rejected"):
+        asyncio.run(client._watch_control(None))
+    client._probe_udp.assert_not_called()
+
+
+def test_guarded_long_outage_retries_same_node_in_place(monkeypatch, tmp_path):
+    client, _ = make_client()
+    client.config.guard_data_dir = str(tmp_path)
+    monkeypatch.setattr(client_module, "WINDOWS_REAUTH_DELAYS", (0, 0))
+    monkeypatch.setattr(client_module, "WINDOWS_REAUTH_LONG_DELAY", 0)
+    accepted = (object(), client.session)
+    client._authenticate = AsyncMock(side_effect=[OSError("offline")] * 6 + [accepted])
+    assert asyncio.run(client._retry_windows_control("127.0.0.1")) is accepted
+    assert all(call.args == ("127.0.0.1",) for call in client._authenticate.await_args_list)
+
+
+def test_guard_monitor_replaces_missing_rules_without_disabling(monkeypatch, tmp_path):
+    client, _ = make_client()
+    client.config.guard_data_dir = str(tmp_path)
+    monkeypatch.setattr(client_module, "WINDOWS_GUARD_CHECK_INTERVAL", 0)
+    monkeypatch.setattr(WindowsPublicGuard, "active", Mock(side_effect=[
+        PlatformError("busy"), True, False, RuntimeError("finished")
+    ]))
+    monkeypatch.setattr(WindowsPublicGuard, "enable", Mock())
+    monkeypatch.setattr(WindowsPublicGuard, "disable", Mock())
+    with pytest.raises(RuntimeError, match="finished"):
+        asyncio.run(client._watch_windows_guard("127.0.0.1"))
+    WindowsPublicGuard.enable.assert_called_once_with(["127.0.0.1", "127.0.0.1"], "10.8.0.2")
+    WindowsPublicGuard.disable.assert_not_called()
 
 
 def test_windows_repeated_control_loss_keeps_adapter_but_bounds_recovery(monkeypatch, tmp_path):

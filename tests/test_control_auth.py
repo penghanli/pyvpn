@@ -3,17 +3,21 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import ssl
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pytest
 
 from pyvpn import client as client_module
 from pyvpn import server as server_module
 
 from pyvpn.cert import generate_self_signed
 from pyvpn.client import ClientConfig, VpnClient
-from pyvpn.constants import CONTROL_VERSION
+from pyvpn.constants import (
+    CONTROL_VERSION, PACKET_TYPE_DATA, PACKET_TYPE_DISCONNECT, PACKET_TYPE_KEEPALIVE, UDP_CONTINUITY,
+)
 from pyvpn.framing import read_frame, write_frame
-from pyvpn.constants import PACKET_TYPE_KEEPALIVE
 from pyvpn.crypto import TunnelCipher, new_session_keys
 from pyvpn.packet import open_packet, seal_packet
 from pyvpn.server import ActiveSession, ServerConfig, VpnServer
@@ -73,6 +77,7 @@ async def _authenticate(server_token: str, client_token: str) -> dict[str, objec
 def test_control_auth_accepts_an_identical_token() -> None:
     response = asyncio.run(_authenticate("same-token", "same-token"))
     assert response["type"] == "accept"
+    assert response["udp_continuity"] is False
     assert response["udp_endpoint"]["ipv4"] == "127.0.0.1"
 
 
@@ -133,15 +138,27 @@ def test_server_echoes_existing_encrypted_udp_keepalive() -> None:
         assert destination == ("192.0.2.10", 50000)
         assert header.packet_type == PACKET_TYPE_KEEPALIVE
         assert plaintext == b""
+        new_addr = ("192.0.2.11", 50001)
+        for seq, addr in ((3, new_addr), (2, destination)):
+            server.handle_udp_datagram(
+                seal_packet(PACKET_TYPE_KEEPALIVE, 7, seq, b"", session.c2s_cipher), addr
+            )
+        assert session.client_addr == new_addr
+        assert transport.sent[1] == new_addr
 
     asyncio.run(scenario())
 
 
-def test_server_replaces_previous_session_with_same_client_id() -> None:
+@pytest.mark.parametrize("free_lower", [False, True])
+def test_server_replaces_previous_session_with_same_client_id(free_lower) -> None:
     async def scenario() -> None:
         config = _server_config("test-token")
-        config.max_clients = 1
+        config.max_clients = 2
         server = VpnServer(config)
+        keys = new_session_keys()
+        first = ActiveSession(7, "other", server.client_pool[0], keys,
+                              TunnelCipher(keys.c2s), TunnelCipher(keys.s2c))
+        server._add_session(first)
         listener = await asyncio.start_server(server.handle_control, "127.0.0.1", 0)
         port = listener.sockets[0].getsockname()[1]
         connections = []
@@ -161,6 +178,10 @@ def test_server_replaces_previous_session_with_same_client_id() -> None:
                 )
                 response = await read_frame(reader)
                 assert response["type"] == "accept"
+                assert response["client_vip"] == "10.8.0.3/32"
+                if free_lower:
+                    server._remove_session(first)
+            server._remove_session(first)
             assert len(server.sessions_by_id) == 1
             assert await asyncio.wait_for(connections[0][0].read(1), 1) == b""
             await write_frame(connections[1][1], {"type": "disconnect"})
@@ -175,7 +196,8 @@ def test_server_replaces_previous_session_with_same_client_id() -> None:
     asyncio.run(scenario())
 
 
-def test_windows_recovers_udp_and_control_without_recreating_wintun(monkeypatch, tmp_path):
+@pytest.mark.parametrize("scenario_name", ["legacy", "udp-only", "handover", "server-restart"])
+def test_windows_recovers_udp_and_control_without_recreating_wintun(monkeypatch, tmp_path, scenario_name):
     """Real TLS and UDP loopback; no OS adapter, firewall or route mutations."""
     cert, key, fingerprint = generate_self_signed("localhost", 1)
     certfile, keyfile = tmp_path / "test.crt", tmp_path / "test.key"
@@ -205,6 +227,13 @@ def test_windows_recovers_udp_and_control_without_recreating_wintun(monkeypatch,
     monkeypatch.setattr(client_module, "WINDOWS_UDP_QUIET", 0.06)
     monkeypatch.setattr(client_module, "WINDOWS_UDP_PROBE_TIMEOUT", 0.06)
     monkeypatch.setattr(client_module, "UDP_PROBE_INTERVAL", 0.01)
+    monkeypatch.setattr(client_module, "WINDOWS_UDP_REBIND_TIMEOUT", 0.3)
+    if scenario_name == "legacy":
+        monkeypatch.setattr(server_module, "UDP_CONTINUITY", "not-supported")
+
+    async def until(predicate):
+        while not predicate():
+            await asyncio.sleep(0.01)
 
     async def scenario():
         server = VpnServer(_server_config("local-test-only"))
@@ -247,36 +276,58 @@ def test_windows_recovers_udp_and_control_without_recreating_wintun(monkeypatch,
             assert client.session is original and original.tx_seq > initial_seq
             assert not ready.is_set() and ready_file.is_file()
 
-            previous.control_writer.transport.abort()
-            await asyncio.wait_for(ready.wait(), 5)
-            assert ready_file.is_file()
-            assert client.session.session_id != original.session_id
-            assert client.session.keys != original.keys
-            assert set(server.sessions_by_id) == {client.session.session_id}
-            assert client._last_udp_received is not None
-
-            # Another TCP loss just after recovery, this time with a stale UDP mapping.
-            ready.clear()
-            second = client.session
-            previous = server.sessions_by_id[second.session_id]
-            blocked = previous.client_addr
-            previous.control_writer.transport.abort()
-            await asyncio.wait_for(ready.wait(), 5)
-            assert ready_file.is_file()
-            assert client.session.keys != second.keys
-            assert set(server.sessions_by_id) == {client.session.session_id}
-            assert server.sessions_by_id[client.session.session_id].client_addr != blocked
-            assert client._last_udp_received is not None
+            assert original.udp_continuity == (scenario_name != "legacy")
+            if scenario_name in ("udp-only", "handover"):
+                seq = original.replay.max_seq
+                if scenario_name == "handover":
+                    blocked = previous.client_addr
+                previous.control_writer.transport.abort()
+                await asyncio.wait_for(until(lambda: (
+                    previous.control_writer is None and client._control_writer is None
+                    and original.replay.max_seq > seq and previous.client_addr != blocked
+                    and ready_file.is_file()
+                )), 2)
+                assert previous.client_addr != blocked
+                server.tun_writer = Mock()
+                packet = b"\x45\x00\x00\x14" + bytes(8) + original.packed_vip + bytes([1, 1, 1, 1])
+                client._send_udp(PACKET_TYPE_DATA, packet)
+                await asyncio.wait_for(until(lambda: server.tun_writer.offer.called), 2)
+                server.tun_writer.offer.assert_called_once_with(packet)
+                assert client.session is original and not ready.is_set() and ready_file.is_file()
+                assert server.sessions_by_id[original.session_id] is previous
+                WindowsPublicGuard.active.assert_not_called()
+            else:
+                for stale_mapping in (False, True):
+                    ready.clear()
+                    old = client.session
+                    previous = server.sessions_by_id[old.session_id]
+                    if stale_mapping:
+                        blocked = previous.client_addr
+                    if scenario_name == "server-restart":
+                        server._remove_session(previous)
+                    previous.control_writer.transport.abort()
+                    await asyncio.wait_for(ready.wait(), 5)
+                    assert ready_file.is_file()
+                    assert client.session.session_id != old.session_id
+                    assert client.session.keys != old.keys
+                    assert set(server.sessions_by_id) == {client.session.session_id}
+                    assert server.sessions_by_id[client.session.session_id].client_addr != blocked
+                    assert client._last_udp_received is not None
+                assert WindowsPublicGuard.active.call_count == 2
             create_tun.assert_called_once()
             tun.configure_client.assert_called_once()
             tun.close.assert_not_called()
             client.network.setup.assert_called_once()
             client.network.cleanup.assert_not_called()
             WindowsPublicGuard.enable.assert_called_once()
-            assert WindowsPublicGuard.active.call_count == 2
-        finally:
             client._stop.set()
             await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(until(lambda: not server.sessions_by_id), 2)
+            assert not server.sessions_by_vip
+        finally:
+            client._stop.set()
+            if not task.done():
+                await asyncio.wait_for(task, 5)
             listener.close()
             await listener.wait_closed()
             server.udp_transport.close()
@@ -285,3 +336,67 @@ def test_windows_recovers_udp_and_control_without_recreating_wintun(monkeypatch,
         tun.close.assert_called_once()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("finish", ["no-udp", "stale", "explicit", "bad-frame"])
+def test_only_unexpected_control_loss_with_live_udp_can_detach(finish):
+    async def scenario():
+        server = VpnServer(_server_config("test-token"))
+        listener = await asyncio.start_server(server.handle_control, "127.0.0.1", 0)
+        async with listener:
+            reader, writer = await asyncio.open_connection("127.0.0.1", listener.sockets[0].getsockname()[1])
+            await write_frame(writer, {
+                "type": "hello", "version": CONTROL_VERSION, "token": "test-token",
+                "capabilities": [UDP_CONTINUITY],
+            })
+            response = await read_frame(reader)
+            session = server.sessions_by_id[response["session_id"]]
+            if finish != "no-udp":
+                session.last_udp_seen = time.monotonic() - (65 if finish == "stale" else 0)
+            if finish in ("explicit", "bad-frame"):
+                await write_frame(writer, {"type": "disconnect" if finish == "explicit" else "invalid"})
+                await read_frame(reader)
+            else:
+                writer.write_eof()
+            await asyncio.wait_for(reader.read(), 2)
+            writer.close()
+            await writer.wait_closed()
+            assert not server.sessions_by_id and not server.sessions_by_vip
+
+    asyncio.run(scenario())
+
+
+def test_udp_disconnect_requires_negotiation_authentication_and_fresh_sequence():
+    server = VpnServer(_server_config("test-token"))
+    keys = new_session_keys()
+    session = ActiveSession(7, "client", server.client_pool[0], keys,
+                            TunnelCipher(keys.c2s), TunnelCipher(keys.s2c))
+    server._add_session(session)
+    addr = ("127.0.0.1", 9000)
+
+    def leave(seq, body=b""):
+        return seal_packet(PACKET_TYPE_DISCONNECT, 7, seq, body, session.c2s_cipher)
+
+    server.handle_udp_datagram(leave(1), addr)
+    assert server.sessions_by_id[7] is session
+    session.udp_continuity = True
+    assert session.replay.accept(2)
+    server.handle_udp_datagram(leave(2), addr)
+    server.handle_udp_datagram(leave(3, b"invalid"), addr)
+    server.handle_udp_datagram(leave(4)[:-1], addr)
+    assert server.sessions_by_id[7] is session
+    server.handle_udp_datagram(leave(4), addr)
+    assert not server.sessions_by_id and not server.sessions_by_vip
+
+
+def test_detached_udp_expiry_is_enforced_between_timer_ticks():
+    server = VpnServer(_server_config("test-token"))
+    keys = new_session_keys()
+    session = ActiveSession(7, "client", server.client_pool[0], keys,
+                            TunnelCipher(keys.c2s), TunnelCipher(keys.s2c), udp_continuity=True)
+    server._add_session(session)
+    session.last_udp_seen = session.last_seen = time.monotonic() - 61
+    server.handle_udp_datagram(
+        seal_packet(PACKET_TYPE_KEEPALIVE, 7, 1, b"", session.c2s_cipher), ("127.0.0.1", 9000)
+    )
+    assert not server.sessions_by_id and not server.sessions_by_vip

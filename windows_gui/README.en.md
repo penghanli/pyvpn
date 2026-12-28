@@ -22,7 +22,14 @@ As of r11, the background route and DNS check allows 30 seconds. A PowerShell ti
 logs `Windows route check inconclusive` and schedules another check. It does not by
 itself trigger route changes or adapter teardown. UDP monitoring runs independently.
 
-If the control connection is lost, the client first tries up to three separately timed logins
+Starting in r12 with an r13 offline server, TCP loss triggers a UDP probe, not a new login.
+The existing session survives if authenticated UDP works, including after a local socket change.
+An older server still requires a login after TCP loss. Automatic retries pin the initially
+resolved control IPv4 until manual disconnect. A fixed exit IP requires stable server-side NAT.
+The worker periodically checks the active firewall policy and tries to restore missing rules;
+external rule changes or a disabled firewall may still expose traffic.
+
+If login is needed, the guarded client tries three times quickly, then waits five seconds between failures
 on the same node, reusing Wintun only when the network settings match and the guard is active.
 Full retries wait 0.5, 1, 2, 3 and then 5 seconds between attempts, resetting on an
 authenticated UDP response. These delays exclude network and connection setup time.

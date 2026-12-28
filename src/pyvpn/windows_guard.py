@@ -63,7 +63,7 @@ class WindowsPublicGuard:
         result = run_powershell(
             f"""
 $ErrorActionPreference = 'Stop'
-$profiles = @(Get-NetFirewallProfile -ErrorAction Stop)
+$profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)
 $profilesOk = $profiles.Count -eq 3 -and @($profiles | Where-Object {{
   $_.Enabled -ne $true -or $_.AllowLocalFirewallRules -eq $false
 }}).Count -eq 0
@@ -71,7 +71,7 @@ $present = @(Get-NetFirewallRule -PolicyStore PersistentStore -Name '{self.prefi
   -ErrorAction SilentlyContinue)
 $effective = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name '{self.prefix}*' `
   -ErrorAction SilentlyContinue | ForEach-Object {{
-    [pscustomobject]@{{name=$_.Name; enabled=($_.Enabled -eq 'True'); block=($_.Action -eq 'Block')}}
+    [pscustomobject]@{{name=$_.Name; enabled=($_.Enabled -eq 'True'); block=($_.Action -eq 'Block' -and $_.Direction -eq 'Outbound')}}
   }})
 [pscustomobject]@{{present=$present.Count; profilesOk=$profilesOk; effective=$effective}} |
   ConvertTo-Json -Compress -Depth 3
@@ -138,25 +138,29 @@ $effective = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name '{self.prefix}
         names_ps = _ps_array(names)
         script = f"""
 $ErrorActionPreference = 'Stop'
-$profiles = @(Get-NetFirewallProfile -ErrorAction Stop)
+$profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)
 if ($profiles.Count -ne 3 -or @($profiles | Where-Object {{
   $_.Enabled -ne $true -or $_.AllowLocalFirewallRules -eq $false
 }}).Count -gt 0) {{ throw 'Windows Firewall must be enabled and local rules allowed on every profile' }}
+$replacementActive = $false
 try {{
   {chr(10).join(rules)}
   $names = {names_ps}
   $effective = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name '{self.prefix}{generation}-*' -ErrorAction Stop)
   if ($effective.Count -ne 2 -or @($effective | Where-Object {{
-    $_.Enabled -ne 'True' -or $_.Action -ne 'Block'
+    $_.Enabled -ne 'True' -or $_.Action -ne 'Block' -or $_.Direction -ne 'Outbound'
   }}).Count -gt 0) {{
     throw 'public guard rules are not active'
   }}
+  $replacementActive = $true
   Get-NetFirewallRule -PolicyStore PersistentStore -Name '{self.prefix}*' -ErrorAction SilentlyContinue |
     Where-Object {{ $names -notcontains $_.Name }} |
     Remove-NetFirewallRule -ErrorAction Stop
 }} catch {{
-  Get-NetFirewallRule -PolicyStore PersistentStore -Name '{self.prefix}{generation}-*' -ErrorAction SilentlyContinue |
-    Remove-NetFirewallRule -ErrorAction SilentlyContinue
+  if (-not $replacementActive) {{
+    Get-NetFirewallRule -PolicyStore PersistentStore -Name '{self.prefix}{generation}-*' -ErrorAction SilentlyContinue |
+      Remove-NetFirewallRule -ErrorAction SilentlyContinue
+  }}
   throw
 }}
 """

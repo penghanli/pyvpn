@@ -40,7 +40,7 @@ def test_client_tun_flood_does_not_starve_other_tasks() -> None:
 
         client = object.__new__(VpnClient)
         client.tun = BusyTun()
-        client.session = SimpleNamespace(client_vip="10.8.0.2")
+        client.session = SimpleNamespace(packed_vip=ipaddress.IPv4Address("10.8.0.2").packed)
         client._send_udp = lambda *_args: None
         task = asyncio.create_task(client.tun_to_udp_loop())
         await asyncio.wait_for(tick.wait(), timeout=1)
@@ -75,7 +75,7 @@ def test_server_tun_flood_does_not_starve_other_tasks() -> None:
         server = object.__new__(VpnServer)
         server.tun = BusyTun()
         server.sessions_by_vip = {
-            ipaddress.IPv4Address("1.1.1.1"): SimpleNamespace(client_addr=("127.0.0.1", 1234))
+            ipaddress.IPv4Address("1.1.1.1").packed: SimpleNamespace(client_addr=("127.0.0.1", 1234))
         }
         server._send_udp = lambda *_args: None
         task = asyncio.create_task(server.tun_to_udp_loop())

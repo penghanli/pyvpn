@@ -6,6 +6,12 @@ inside the extracted package directory and keep server profiles in a local
 `config/servers.json`. Existing system-wide client installations are left
 unchanged. Fresh server installs default to ten simultaneous clients.
 
+In r13, the server and desktop clients negotiate `udp-continuity-v1` during TLS login.
+If TCP fails after UDP is established, authenticated UDP traffic keeps the same session alive.
+Older peers keep the original TCP lifetime. Upgrade the server first, then desktop clients
+(offline r13, Windows GUI r12 or macOS GUI r3). No new ports or credentials are needed.
+For an isolated packet processing benchmark see `benchmarks/packets.py`.
+
 ## Outputs
 
 `offline_release/dist/` receives seven platform/role archives plus one
@@ -58,8 +64,8 @@ Push `offline-v<version>` only after the matching commit is on `main`. The tag
 workflow builds all seven packages and creates a prerelease:
 
 ```text
-git tag offline-v0.1.0-r12
-git push origin offline-v0.1.0-r12
+git tag offline-v0.1.0-r13
+git push origin offline-v0.1.0-r13
 ```
 
 Keep the release as a prerelease until Windows x64, Linux x86_64, Linux ARM64,
@@ -67,7 +73,7 @@ Intel Mac, and Apple Silicon Mac have each passed a real connect, route, DNS,
 and disconnect-restoration test. Then promote the same release:
 
 ```text
-gh release edit offline-v0.1.0-r12 --prerelease=false
+gh release edit offline-v0.1.0-r13 --prerelease=false
 ```
 
 Download and verify every release asset into the ignored local `dist/`:
