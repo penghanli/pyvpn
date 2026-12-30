@@ -27,6 +27,7 @@ CONF = SWAN / "conf.d/pyvpn-ios.conf"
 CA = SWAN / "x509ca/pyvpn-ios-ca.pem"
 SERVER = SWAN / "x509/pyvpn-ios.pem"
 KEY = SWAN / "private/pyvpn-ios.pem"
+COMPACT = "pyvpn-ios-compact.pem"
 DROPIN = Path("/etc/systemd/system/strongswan.service.d/pyvpn-ios.conf")
 SERVICE = "strongswan.service"
 PACKAGES = (
@@ -67,19 +68,21 @@ def init_ca(node):
         "-keyout", ROOT / "ca.key", "-out", CA)
 
 
-def issue(identity, key, cert, *, server=False):
+def issue(identity, key, cert, *, server=False, compact=False):
     san = ("DNS:" if server else "email:") + identity
     eku = "serverAuth" if server else "clientAuth"
+    usage = "digitalSignature" if compact else "digitalSignature,keyEncipherment"
     with tempfile.TemporaryDirectory(dir=ROOT) as d:
         ext = Path(d) / "extensions"
         write(ext, f"""basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
+keyUsage=critical,{usage}
 extendedKeyUsage={eku}
 subjectAltName={san}
 subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid,issuer
 """)
-        key_args = ("-key", key) if key.exists() else ("-nodes", "-newkey", "rsa:2048", "-keyout", key)
+        key_type = ("ec", "-pkeyopt", "ec_paramgen_curve:prime256v1") if compact else ("rsa:2048",)
+        key_args = ("-key", key) if key.exists() else ("-nodes", "-newkey", *key_type, "-keyout", key)
         req = run("openssl", "req", "-new", *key_args, "-subj", "/CN=" + identity).stdout
         run("openssl", "x509", "-req", "-sha256", "-days", "365", "-extfile", ext,
             "-set_serial", "0x" + secrets.token_hex(16), "-CA", CA,
@@ -92,13 +95,26 @@ def server_id(state):
     return f"gw-{state['node']}.ike.invalid"
 
 
-def renew_server(state):
-    if not KEY.exists():
+def gateway_cert(state, *, compact=False, create=False):
+    key = KEY.with_name(COMPACT) if compact else KEY
+    target = SERVER.with_name(COMPACT) if compact else SERVER
+    if not key.exists() and (not create or target.exists()):
         raise RuntimeError("Missing gateway key. Restore the original installation.")
     with tempfile.TemporaryDirectory(dir=ROOT) as d:
         cert = Path(d) / "server.pem"
-        issue(server_id(state), KEY, cert, server=True)
-        write(SERVER, cert.read_bytes())
+        source = key if key.exists() else Path(d) / "server.key"
+        issue(server_id(state), source, cert, server=True, compact=compact)
+        run("openssl", "verify", "-purpose", "sslserver", "-verify_hostname",
+            server_id(state), "-CAfile", CA, cert)
+        if source != key:
+            write(key, source.read_bytes())
+        write(target, cert.read_bytes())
+
+
+def renew_server(state):
+    if state.get("compact_users"):
+        gateway_cert(state, compact=True)
+    gateway_cert(state)
     run("systemctl", "restart", SERVICE)
     print("Gateway certificate renewed. Existing client profiles remain valid.")
 
@@ -149,6 +165,7 @@ def make_profile(state, name, identity, password):
 
 def swan_config(state):
     connections = []
+    compact = set(state.get("compact_users", []))
     for name, identity in sorted(state["users"].items()):
         check_name(name)
         connections.append(f"""
@@ -164,7 +181,7 @@ def swan_config(state):
         unique = replace
         local {{
             auth = pubkey
-            certs = {SERVER.name}
+            certs = {COMPACT if name in compact else SERVER.name}
             id = {server_id(state)}
         }}
         remote {{
@@ -198,6 +215,39 @@ def persist(state):
     write(CONF, swan_config(state))
 
 
+def set_compact(state, names, enabled):
+    unknown = set(names) - state["users"].keys()
+    if unknown:
+        raise ValueError("Unknown user: " + ", ".join(sorted(unknown)))
+    current = set(state.get("compact_users", []))
+    selected = current.union(names) if enabled else current.difference(names)
+    if CONF.read_text() != swan_config(state):
+        raise RuntimeError("Gateway configuration differs from saved state. Check it before switching.")
+    if selected:
+        cert = SERVER.with_name(COMPACT)
+        if not cert.exists() or run("openssl", "x509", "-in", cert, "-noout",
+                                    "-checkend", "0", check=False).returncode:
+            gateway_cert(state, compact=True, create=True)
+        if not KEY.is_file() or not KEY.with_name(COMPACT).is_file():
+            raise RuntimeError("Missing gateway key. Restore the original installation.")
+        # Load both identities together from the normal swanctl credential store.
+        run("swanctl", "--load-creds", "--noprompt")
+    updated = dict(state, compact_users=sorted(selected))
+    try:
+        persist(updated)
+        run("swanctl", "--load-conns")
+        active = run("swanctl", "--list-conns").stdout.decode()
+        loaded = set(re.findall(r"^pyvpn-ios-([a-z0-9-]+):", active, re.MULTILINE))
+        if loaded != state["users"].keys():
+            raise RuntimeError("Unexpected IKEv2 connection list after reload.")
+    except Exception:
+        persist(state)
+        run("swanctl", "--load-conns")
+        raise
+    state.update(updated)
+    print("Compact gateway:", ", ".join(sorted(selected)) or "off")
+
+
 def add(state, name):
     check_name(name)
     path = PROFILES / (name + ".mobileconfig")
@@ -227,6 +277,8 @@ def revoke(state, name):
     if name not in state["users"] and name not in state["pending"]:
         raise ValueError("Unknown user.")
     state["users"].pop(name, None)
+    if name in state.get("compact_users", []):
+        state["compact_users"].remove(name)
     if name not in state["pending"]:
         state["pending"].append(name)
     persist(state)
@@ -362,6 +414,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("install").add_argument("host", help="VPS public IPv4")
+    compact = commands.add_parser("compact", help="Select the smaller ECDSA gateway certificate by user")
+    compact.add_argument("mode", choices=("on", "off"))
+    compact.add_argument("names", nargs="+")
     for command in ("add", "revoke"):
         commands.add_parser(command).add_argument("name")
     for command in ("list", "status", "renew-server", "network-up", "network-down"):
@@ -389,6 +444,8 @@ def main():
             add(state, args.name)
         elif args.cmd == "revoke":
             revoke(state, args.name)
+        elif args.cmd == "compact":
+            set_compact(state, args.names, args.mode == "on")
         elif args.cmd == "renew-server":
             renew_server(state)
         elif args.cmd == "list":
@@ -400,6 +457,10 @@ def main():
             print(state["host"], state["pool"], "forwarding:",
                   Path("/proc/sys/net/ipv4/ip_forward").read_text().strip())
             print(run("openssl", "x509", "-in", SERVER, "-noout", "-enddate").stdout.decode())
+            if state.get("compact_users"):
+                print("Compact gateway:", ", ".join(state["compact_users"]))
+                print(run("openssl", "x509", "-in", SERVER.with_name(COMPACT),
+                          "-noout", "-enddate").stdout.decode())
             print(run("swanctl", "--list-sas").stdout.decode() or "No active IKEv2 sessions.")
 
 

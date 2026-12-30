@@ -20,8 +20,9 @@ class GatewayTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        (root / "private").mkdir()
         paths = patch.multiple(app, ROOT=root, PROFILES=root / "profiles", STATE=root / "state",
-                               CONF=root / "ios.conf", KEY=root / "gateway.key",
+                               CONF=root / "ios.conf", KEY=root / "private" / "gateway.key",
                                SERVER=root / "server.pem", CA=root / "ca.pem")
         paths.start()
         self.addCleanup(paths.stop)
@@ -79,6 +80,60 @@ class GatewayTest(unittest.TestCase):
         with patch.object(app, "run", return_value=Mock(stdout=b"")):
             app.revoke(saved, "alice")
         self.assertEqual(saved["pending"], [])
+
+    def test_compact_switch_rollback(self):
+        self.state.update(users={"phone": "alice", "laptop": "bob"}, compact_users=["phone"])
+        app.persist(self.state)
+        before = app.CONF.read_bytes()
+        with patch.object(app, "run", return_value=Mock(stdout=b"")) as run:
+            with self.assertRaisesRegex(ValueError, "Unknown user"):
+                app.set_compact(self.state, ["other"], True)
+            run.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "Unexpected IKEv2"):
+                app.set_compact(self.state, ["phone"], False)
+        self.assertEqual(before, app.CONF.read_bytes())
+        self.assertEqual(json.loads(app.STATE.read_text()), self.state)
+        self.assertEqual(self.state["compact_users"], ["phone"])
+
+    @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL")
+    def test_compact_gateway_per_user_and_renewal(self):
+        app.init_ca(self.state["node"])
+        app.issue(app.server_id(self.state), app.KEY, app.SERVER, server=True)
+        original = app.run
+        rsa_cert = app.SERVER.read_bytes()
+        self.state["users"] = {"phone": "a", "phone-2": "b", "phone-mac": "c"}
+        app.persist(self.state)
+
+        def isolated(*args, **kwargs):
+            if args[0] == "swanctl":
+                listing = "".join(f"pyvpn-ios-{name}: IKEv2\n" for name in self.state["users"])
+                return Mock(stdout=listing.encode() if args[1] == "--list-conns" else b"")
+            if args[0] == "systemctl":
+                self.assertEqual(args, ("systemctl", "restart", "strongswan.service"))
+                return Mock()
+            self.assertEqual(args[0], "openssl")
+            return original(*args, **kwargs)
+
+        with patch.object(app, "run", side_effect=isolated) as run:
+            app.set_compact(self.state, ["phone", "phone-2"], True)
+            self.assertFalse(any(c.args[0] == "systemctl" for c in run.call_args_list))
+            run.assert_any_call("swanctl", "--load-creds", "--noprompt")
+            self.assertEqual(app.SERVER.read_bytes(), rsa_cert)
+            saved = json.loads(app.STATE.read_text())
+            config = app.swan_config(saved)
+            self.assertEqual(app.CONF.read_text(), config)
+            self.assertEqual(config.count("certs = " + app.COMPACT), 2)
+            self.assertIn("certs = " + app.SERVER.name, config.split("pyvpn-ios-phone-mac {")[1])
+            cert = app.SERVER.with_name(app.COMPACT)
+            key = app.KEY.with_name(app.COMPACT).read_bytes()
+            self.assertIn(b"prime256v1", original("openssl", "x509", "-in", cert, "-text", "-noout").stdout)
+            self.assertLess(len(cert.read_bytes()), len(rsa_cert))
+            app.renew_server(self.state)
+            self.assertEqual(app.KEY.with_name(app.COMPACT).read_bytes(), key)
+            app.revoke(self.state, "phone-2")
+            self.assertEqual(json.loads(app.STATE.read_text())["compact_users"], ["phone"])
+            app.set_compact(self.state, ["phone"], False)
+            self.assertNotIn(app.COMPACT, app.CONF.read_text())
 
     @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL")
     def test_real_certificates_profiles_and_reissue(self):
