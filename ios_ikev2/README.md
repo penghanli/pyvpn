@@ -15,7 +15,7 @@
 以 root 登录 Bash（普通用户先运行 `sudo -i`），执行下面一行，提示时填 **VPS 的公网 IPv4**，不带端口：
 
 ```bash
-(read -rp 'VPS IPv4: ' ip && f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/penghanli/pyvpn/050410dd157d19c152ab8060dbccd3ca1d098524/ios_ikev2/pyvpn_ios.py -o "$f" && echo "dde4488e393278697b455f8f35d3f76837ba14c06472f945935fc1abea1f375b  $f" | sha256sum -c - && python3 -I "$f" install "$ip")
+(read -rp 'VPS IPv4: ' ip && f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/penghanli/pyvpn/802bc7b9f7d937a4097c78229778f2dcca450826/ios_ikev2/pyvpn_ios.py -o "$f" && echo "c3d5b47292dc121bd6f2150cad2acf8a8084316882053410ee663a7ac9870e82  $f" | sha256sum -c - && python3 -I "$f" install "$ip")
 ```
 
 无法访问 GitHub 时，也可以从可信渠道上传本目录的 `pyvpn_ios.py`，在服务器运行
@@ -71,6 +71,21 @@ pyvpn-ios revoke alice
 服务端和设备证书有效期各 365 天，专用 CA 为 10 年。到期前运行 `pyvpn-ios renew-server`
 续签服务端证书（只重启 strongSwan，现有客户端无需重装）；设备证书到期前逐个撤销重发。
 CA、私钥和身份清单位于 `/var/lib/pyvpn-ios`、`/etc/swanctl`，仅作加密备份，切勿外发。
+
+## 可选：按设备缩小认证响应
+
+如果手机一直显示“正在连接”，服务端已验证设备证书，却持续收到相同的 IKE_AUTH 重试，
+可对指定设备改用同一 CA 签发的 ECDSA P-256 网关证书。它能缩短认证响应，减少分片，
+不保证所有网络都能单包传输。设备证书、密码和描述文件不变，未指定的用户沿用原配置。
+
+```bash
+pyvpn-ios compact on alice bob
+pyvpn-ios status
+```
+
+断开后重新连接测试，确认能实际打开网页。设置持续生效，不会定时恢复。
+手动切回原 RSA 网关证书：`pyvpn-ios compact off alice bob`。这两种切换都不重启服务。
+撤销账号时同时取消其选择；新账号默认使用 RSA。
 
 ## 仅在故障时检查
 
